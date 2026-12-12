@@ -1,63 +1,75 @@
-"""Grounded Retrieval-Augmented Generation (RAG) module for ResearchMate AI.
+"""Multi-document RAG pipeline with ChromaDB and Gemini embeddings.
 
-This module handles:
-1. Splitting extracted PDF text into overlapping chunks with 1-based page metadata.
-2. Embedding document chunks with Gemini RETRIEVAL_DOCUMENT embeddings.
-3. Storing and querying vector representations in a persistent local ChromaDB collection.
-4. Embedding user questions with Gemini RETRIEVAL_QUERY embeddings for vector compatibility.
-5. Strict document isolation so retrieval is scoped only to the active uploaded paper.
-6. Transparent multi-stage progress tracking with chunk counts and elapsed timing.
-7. Verification that partially indexed papers are cleaned up and never treated as complete.
-8. Generating answers grounded strictly in retrieved excerpts via LangChain LCEL chain.
+Implements:
+- Gemini RETRIEVAL_DOCUMENT / RETRIEVAL_QUERY embedding wrapper (models/gemini-embedding-001)
+- Multi-PDF chunking and deduplicated ChromaDB indexing
+- Per-paper balanced retrieval (`retrieve_across_papers`)
+- Strict citation formatting: [Paper Title | File: doc_id | Page X | Section Y]
+- Collection inventory and reset management
 """
 
+from __future__ import annotations
+
 import os
+import re
 import time
-from typing import Any, Callable, Dict, List, Optional, Set
+from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple, Union
+
 import chromadb
 from chromadb.config import Settings as ChromaSettings
-from langchain_chroma import Chroma
-from langchain_core.documents import Document
-from langchain_core.embeddings import Embeddings
-from langchain_google_genai import GoogleGenerativeAIEmbeddings
+from google import genai
+from google.genai import types
 
 from researchmate.config import settings
-from researchmate.pdf import ExtractedPage
-from researchmate.prompts import build_paper_qa_chain
+from researchmate.pdf import (
+    ExtractedDocument,
+    ExtractedPage,
+    PaperChunk,
+    chunk_extracted_document,
+    extract_multiple_pdfs,
+)
+
+COLLECTION_NAME = "papercompare_papers"
 
 
 class RAGError(Exception):
     """Base exception for RAG pipeline errors."""
-    pass
 
 
 class MissingAPIKeyError(RAGError):
     """Raised when the Gemini API key is missing."""
-    pass
 
 
 class EmbeddingError(RAGError):
     """Raised when embedding generation fails or times out."""
-    pass
 
 
 class RetrievalError(RAGError):
     """Raised when vector search fails."""
-    pass
 
 
 class GenerationError(RAGError):
-    """Raised when answer synthesis fails or times out."""
-    pass
+    """Raised when LLM synthesis fails or times out."""
+
+
+def format_citation(paper_title: str, doc_id: str, page: int, section: str) -> str:
+    """Format a strict passage citation string."""
+    title = (paper_title or doc_id or "Unknown Paper").strip()
+    file_id = (doc_id or "unknown.pdf").strip()
+    sec = (section or "General").strip()
+    return f"[{title} | File: {file_id} | Page {int(page)} | Section {sec}]"
+
+
+def format_short_citation(paper_title: str, page: int, section: str) -> str:
+    """Format an inline finding citation string."""
+    title = (paper_title or "Unknown Paper").strip()
+    sec = (section or "General").strip()
+    return f"[{title}, Page {int(page)}, Section {sec}]"
 
 
 def format_actionable_error(exc: Exception, api_key: Optional[str] = None) -> str:
-    """Format exceptions into beginner-friendly, actionable diagnostic messages.
-
-    Ensures the raw API key is never printed or displayed in UI or logs.
-    """
+    """Format exceptions into clear diagnostic messages while redacting any API key."""
     msg = str(exc)
-    # Mask API key if it appears anywhere in exception details
     key_to_mask = api_key or settings.gemini_api_key
     if key_to_mask and len(key_to_mask) > 4 and key_to_mask in msg:
         msg = msg.replace(key_to_mask, "[REDACTED_API_KEY]")
@@ -66,229 +78,153 @@ def format_actionable_error(exc: Exception, api_key: Optional[str] = None) -> st
 
     if "api key is not configured" in msg_lower or "missingapikey" in msg_lower:
         return (
-            "Gemini API key is required. Please enter your API key in the sidebar under 'AI Configuration', "
-            "or set GEMINI_API_KEY in your Streamlit Cloud Secrets / .env file."
+            "Gemini API key is required. Please enter your API key in the sidebar under "
+            "'API Key Status', or set GEMINI_API_KEY in your .env file / Streamlit Secrets."
         )
-    if any(kw in msg_lower for kw in (
-        "api_key_invalid", "api key not valid", "unauthenticated", "401",
-        "access_token_type_unsupported", "access_token"
-    )) or ("invalid_argument" in msg_lower and "key" in msg_lower):
-        return (
-            "Invalid Gemini API key: Google rejected the key (401 Unauthenticated). "
-            "Please ensure you are using a standard Gemini API key from Google AI Studio (https://aistudio.google.com/app/apikey). "
-            "Note: Valid Google AI Studio keys start with 'AIzaSy'. Access tokens or OAuth tokens starting with 'AQ.' are not supported."
+    if any(
+        kw in msg_lower
+        for kw in (
+            "api_key_invalid",
+            "api key not valid",
+            "unauthenticated",
+            "401",
+            "access_token_type_unsupported",
+            "access_token",
         )
-    if "permission_denied" in msg_lower:
+    ) or ("invalid_argument" in msg_lower and "key" in msg_lower):
         return (
-            "Permission denied by Google AI Studio. Please verify that your API key has access to Gemini models and has billing or quota configured."
+            "Invalid Gemini API key (401 Unauthenticated). "
+            "Please use a valid Google AI Studio API key starting with 'AIzaSy'."
         )
-    if "deadline" in msg_lower or "timed out" in msg_lower or "timeout" in msg_lower or "504" in msg_lower:
+    if "permission_denied" in msg_lower or "403" in msg_lower:
         return (
-            "Gemini request timed out (504 Deadline Exceeded). "
-            "The model took too long to generate a response. Please try submitting again."
+            "Permission denied by Google AI Studio (403). "
+            "Verify that your API key has access to Gemini models and active quota."
         )
-    if "resource_exhausted" in msg_lower or "429" in msg_lower or "quota" in msg_lower:
+    if any(kw in msg_lower for kw in ("deadline", "timed out", "timeout", "504")):
+        return "Gemini request timed out (504). Please try submitting the request again."
+    if any(kw in msg_lower for kw in ("resource_exhausted", "429", "quota")):
         return (
-            "Gemini API rate limit or quota exceeded. Please wait a moment before trying again, or check your quota in Google AI Studio."
+            "Gemini API rate limit or quota exceeded (429). "
+            "Please wait a moment before retrying or check your Google AI Studio quota."
         )
     if "not found" in msg_lower or "404" in msg_lower:
-        return (
-            "The requested AI model was not found or is unsupported for this API version. Research AI automatically switches to gemini-2.0-flash."
-        )
-    if "dns" in msg_lower or "nodename" in msg_lower or "503" in msg_lower or "connecterror" in msg_lower or "connectionerror" in msg_lower:
-        return (
-            "Unable to connect to Google Gemini services. Please verify your internet connection, proxy, or firewall settings."
-        )
+        return "The requested Gemini model was not found or is unsupported for this API key."
+    if any(
+        kw in msg_lower
+        for kw in ("dns", "nodename", "503", "connecterror", "connectionerror")
+    ):
+        return "Unable to connect to Google Gemini services. Verify your network connectivity."
 
     return f"Service error: {msg}"
 
 
-class GeminiRetrievalEmbeddings(Embeddings):
-    """Gemini embedding function enforcing appropriate retrieval task types:
-    - RETRIEVAL_DOCUMENT when embedding document passages for ChromaDB storage.
-    - RETRIEVAL_QUERY when embedding the user query for similarity search.
+class GeminiRetrievalEmbeddings:
+    """Gemini embedding wrapper supporting RETRIEVAL_DOCUMENT and RETRIEVAL_QUERY."""
 
-    Configured with fallback to stable models and clean timeout handling.
-    """
+    def __init__(
+        self,
+        model: Optional[str] = None,
+        google_api_key: Optional[str] = None,
+        timeout: float = 60.0,
+        batch_size: int = 50,
+    ):
+        raw_model = model or settings.gemini_embedding_model or "models/gemini-embedding-001"
+        if not raw_model.startswith("models/"):
+            raw_model = f"models/{raw_model}"
 
-    def __init__(self, model: str, google_api_key: str, timeout: float = 60.0):
-        # Ensure model has models/ prefix
-        if not model:
-            model = settings.gemini_embedding_model or "models/gemini-embedding-001"
-        elif not model.startswith("models/"):
-            model = f"models/{model}"
+        key = google_api_key or settings.gemini_api_key
+        if not key or key.strip() in ("", "your_api_key_here", "your_gemini_api_key_here", "replace-with-your-gemini-api-key"):
+            raise MissingAPIKeyError(
+                "Gemini API key is not configured. Please add GEMINI_API_KEY to .env or Streamlit Secrets."
+            )
 
-        self.model = model
-        self.google_api_key = google_api_key
+        self.model = raw_model
+        self.google_api_key = key.strip()
         self.timeout = timeout
-        request_opts = {"timeout": timeout}
+        self.batch_size = max(1, batch_size)
+        http_options = types.HttpOptions(timeout=int(timeout * 1000)) if timeout else None
+        self._client = genai.Client(api_key=self.google_api_key, http_options=http_options)
 
-        # Document embedder with RETRIEVAL_DOCUMENT
-        self._doc_embedder = GoogleGenerativeAIEmbeddings(
-            model=model,
-            google_api_key=google_api_key,
-            task_type="RETRIEVAL_DOCUMENT",
-            request_options=request_opts,
-        )
-        # Query embedder with RETRIEVAL_QUERY
-        self._query_embedder = GoogleGenerativeAIEmbeddings(
-            model=model,
-            google_api_key=google_api_key,
-            task_type="RETRIEVAL_QUERY",
-            request_options=request_opts,
+    def _embed_batch(self, contents: List[str], task_type: Optional[str]) -> List[List[float]]:
+        candidate_models = [self.model]
+        if self.model != "models/gemini-embedding-001":
+            candidate_models.append("models/gemini-embedding-001")
+        if self.model != "models/text-embedding-004":
+            candidate_models.append("models/text-embedding-004")
+
+        last_exc: Optional[Exception] = None
+        for model_name in candidate_models:
+            for t_type in ([task_type, None] if task_type else [None]):
+                for attempt in range(4):
+                    try:
+                        config = types.EmbedContentConfig(task_type=t_type) if t_type else None
+                        resp = self._client.models.embed_content(
+                            model=model_name,
+                            contents=contents,
+                            config=config,
+                        )
+                        vectors = [list(e.values) for e in (resp.embeddings or [])]
+                        if len(vectors) == len(contents):
+                            return vectors
+                        break
+                    except Exception as exc:
+                        last_exc = exc
+                        err_str = str(exc).lower()
+                        if any(
+                            kw in err_str
+                            for kw in (
+                                "401",
+                                "unauthenticated",
+                                "api key not valid",
+                                "api_key_invalid",
+                                "403",
+                                "permission_denied",
+                            )
+                        ):
+                            raise EmbeddingError(format_actionable_error(exc, self.google_api_key)) from exc
+
+                        if ("429" in err_str or "resource_exhausted" in err_str) and attempt < 3:
+                            delay_match = re.search(r"retry in (\d+(?:\.\d+)?)s", err_str)
+                            wait_sec = float(delay_match.group(1)) + 2.0 if delay_match else 60.0
+                            wait_sec = min(max(wait_sec, 10.0), 68.0)
+                            time.sleep(wait_sec)
+                            continue
+
+                        if "429" in err_str or "resource_exhausted" in err_str:
+                            raise EmbeddingError(format_actionable_error(exc, self.google_api_key)) from exc
+                        break
+
+        raise EmbeddingError(
+            format_actionable_error(last_exc or RuntimeError("Empty embedding response"), self.google_api_key)
         )
 
     def embed_documents(self, texts: List[str]) -> List[List[float]]:
-        """Embed document chunks using RETRIEVAL_DOCUMENT task type."""
-        try:
-            return self._doc_embedder.embed_documents(texts)
-        except Exception as exc:
-            # Fallback 1: without task_type
-            try:
-                fallback = GoogleGenerativeAIEmbeddings(
-                    model=self.model,
-                    google_api_key=self.google_api_key,
-                    request_options={"timeout": self.timeout},
-                )
-                return fallback.embed_documents(texts)
-            except Exception:
-                # Fallback 2: try alternative embedding model
-                alt_model = "models/gemini-embedding-001" if "text-embedding" in self.model else "models/text-embedding-004"
-                try:
-                    fallback_default = GoogleGenerativeAIEmbeddings(
-                        model=alt_model,
-                        google_api_key=self.google_api_key,
-                        request_options={"timeout": self.timeout},
-                    )
-                    return fallback_default.embed_documents(texts)
-                except Exception as inner_exc:
-                    actionable = format_actionable_error(inner_exc, self.google_api_key)
-                    raise EmbeddingError(actionable) from exc
+        """Embed document chunks using RETRIEVAL_DOCUMENT task type in batches."""
+        if not texts:
+            return []
+        all_vectors: List[List[float]] = []
+        for idx in range(0, len(texts), self.batch_size):
+            batch = texts[idx : idx + self.batch_size]
+            all_vectors.extend(self._embed_batch(batch, task_type="RETRIEVAL_DOCUMENT"))
+        return all_vectors
 
     def embed_query(self, text: str) -> List[float]:
-        """Embed user query using RETRIEVAL_QUERY task type."""
-        try:
-            return self._query_embedder.embed_query(text)
-        except Exception as exc:
-            # Fallback 1: without task_type
-            try:
-                fallback = GoogleGenerativeAIEmbeddings(
-                    model=self.model,
-                    google_api_key=self.google_api_key,
-                    request_options={"timeout": self.timeout},
-                )
-                return fallback.embed_query(text)
-            except Exception:
-                # Fallback 2: try alternative embedding model
-                alt_model = "models/gemini-embedding-001" if "text-embedding" in self.model else "models/text-embedding-004"
-                try:
-                    fallback_default = GoogleGenerativeAIEmbeddings(
-                        model=alt_model,
-                        google_api_key=self.google_api_key,
-                        request_options={"timeout": self.timeout},
-                    )
-                    return fallback_default.embed_query(text)
-                except Exception as inner_exc:
-                    actionable = format_actionable_error(inner_exc, self.google_api_key)
-                    raise EmbeddingError(actionable) from exc
+        """Embed a search query using RETRIEVAL_QUERY task type."""
+        vectors = self._embed_batch([text], task_type="RETRIEVAL_QUERY")
+        return vectors[0]
 
 
-def split_pages_into_chunks(
-    pages: List[ExtractedPage],
-    filename: str,
-    chunk_size: int = 800,
-    chunk_overlap: int = 150,
-) -> List[Document]:
-    """Split extracted PDF pages into overlapping chunks while preserving metadata.
-
-    Args:
-        pages: List of ExtractedPage objects with 1-based page numbers.
-        filename: Name of the research paper PDF.
-        chunk_size: Target maximum character length per chunk.
-        chunk_overlap: Overlapping characters between consecutive chunks.
-
-    Returns:
-        List of LangChain Document objects with page, filename, and chunk_index metadata.
-    """
-    documents: List[Document] = []
-    chunk_index = 0
-
-    for page in pages:
-        cleaned_text = page.text.strip()
-        if not cleaned_text:
-            continue
-
-        text_len = len(cleaned_text)
-        start = 0
-
-        while start < text_len:
-            end = start + chunk_size
-
-            if end >= text_len:
-                chunk = cleaned_text[start:].strip()
-                if chunk:
-                    documents.append(
-                        Document(
-                            page_content=chunk,
-                            metadata={
-                                "page": page.page_number,  # 1-based original page number
-                                "filename": filename,
-                                "chunk_index": chunk_index,
-                            },
-                        )
-                    )
-                    chunk_index += 1
-                break
-
-            # Find natural breakpoint: paragraph > line break > sentence end > space
-            breakpoint = -1
-            for sep in ["\n\n", "\n", ". ", " "]:
-                pos = cleaned_text.rfind(sep, start + chunk_overlap, end)
-                if pos != -1:
-                    breakpoint = pos + len(sep)
-                    break
-
-            if breakpoint == -1:
-                breakpoint = end
-
-            chunk = cleaned_text[start:breakpoint].strip()
-            if chunk:
-                documents.append(
-                    Document(
-                        page_content=chunk,
-                        metadata={
-                            "page": page.page_number,
-                            "filename": filename,
-                            "chunk_index": chunk_index,
-                        },
-                    )
-                )
-                chunk_index += 1
-
-            start = max(start + 1, breakpoint - chunk_overlap)
-
-    return documents
-
-
-def get_embedding_function(api_key: Optional[str] = None, timeout: float = 60.0) -> Embeddings:
-    """Instantiate the Gemini retrieval embedding function.
-
-    Args:
-        api_key: Optional Gemini API key; defaults to settings.gemini_api_key.
-        timeout: Request timeout in seconds.
-
-    Returns:
-        GeminiRetrievalEmbeddings instance.
-
-    Raises:
-        MissingAPIKeyError: If no valid API key is found.
-    """
+def get_embedding_function(
+    api_key: Optional[str] = None,
+    timeout: float = 60.0,
+) -> GeminiRetrievalEmbeddings:
+    """Instantiate the default Gemini embedding wrapper."""
     key = api_key or settings.gemini_api_key
-    if not key or key.strip() in ("", "your_gemini_api_key_here"):
+    if not key or key.strip() in ("", "your_api_key_here", "your_gemini_api_key_here", "replace-with-your-gemini-api-key"):
         raise MissingAPIKeyError(
-            "Gemini API key is not configured. Please add GEMINI_API_KEY to your local .env file."
+            "Gemini API key is not configured. Please set GEMINI_API_KEY in .env, Streamlit Secrets, or the sidebar."
         )
-
     return GeminiRetrievalEmbeddings(
         model=settings.gemini_embedding_model,
         google_api_key=key,
@@ -296,325 +232,347 @@ def get_embedding_function(api_key: Optional[str] = None, timeout: float = 60.0)
     )
 
 
-def get_chroma_client() -> chromadb.api.ClientAPI:
-    """Create or return a ChromaDB client using CHROMA_DIR with in-memory fallback for cloud environments."""
-    persist_dir = settings.chroma_dir or "./chroma_db"
+def get_chroma_client(persist_dir: Optional[str] = None) -> chromadb.api.ClientAPI:
+    """Create or return a ChromaDB PersistentClient with EphemeralClient fallback."""
+    target_dir = persist_dir or settings.chroma_dir or "./chroma_db"
     try:
-        os.makedirs(persist_dir, exist_ok=True)
+        os.makedirs(target_dir, exist_ok=True)
         return chromadb.PersistentClient(
-            path=persist_dir,
+            path=target_dir,
             settings=ChromaSettings(anonymized_telemetry=False),
         )
     except Exception:
-        # Fallback to in-memory EphemeralClient for cloud sandboxes without persistent write permissions
         return chromadb.EphemeralClient(
             settings=ChromaSettings(anonymized_telemetry=False)
         )
 
 
-def get_vectorstore(
-    embedding_function: Optional[Embeddings] = None,
-    collection_name: str = "researchmate_papers",
-) -> Chroma:
-    """Initialize or load the local persistent Chroma vector store."""
-    ef = embedding_function or get_embedding_function()
-    client = get_chroma_client()
-    return Chroma(
-        collection_name=collection_name,
-        embedding_function=ef,
-        client=client,
+def get_collection(
+    client: Optional[chromadb.api.ClientAPI] = None,
+    collection_name: str = COLLECTION_NAME,
+    persist_dir: Optional[str] = None,
+) -> chromadb.Collection:
+    """Initialize or load the ChromaDB cosine-similarity collection."""
+    chroma_client = client or get_chroma_client(persist_dir=persist_dir)
+    return chroma_client.get_or_create_collection(
+        name=collection_name,
+        metadata={"hnsw:space": "cosine"},
     )
 
 
-def is_paper_fully_indexed(
-    filename: str,
-    pages: Optional[List[ExtractedPage]] = None,
-    vectorstore: Optional[Chroma] = None,
-) -> bool:
-    """Check if the paper is fully and completely indexed in ChromaDB.
+def clear_collection(
+    client: Optional[chromadb.api.ClientAPI] = None,
+    collection_name: str = COLLECTION_NAME,
+    persist_dir: Optional[str] = None,
+    collection: Optional[chromadb.Collection] = None,
+) -> chromadb.Collection:
+    """Delete all items or recreate the ChromaDB collection to remove all indexed papers."""
+    if collection is not None and client is None:
+        existing = collection.get(include=[])
+        ids = existing.get("ids") or []
+        if ids:
+            collection.delete(ids=ids)
+        return collection
 
-    If pages are supplied, computes the exact expected chunk IDs and verifies that
-    ALL expected chunks are stored. If an indexing attempt was previously interrupted
-    midway, this returns False so partial indexing is never treated as complete.
-
-    Args:
-        filename: Name of the paper file.
-        pages: Optional list of ExtractedPage objects.
-        vectorstore: Optional Chroma vector store instance.
-
-    Returns:
-        True if all expected chunks are verified in the vector store; False otherwise.
-    """
+    chroma_client = client or get_chroma_client(persist_dir=persist_dir)
     try:
-        vs = vectorstore or get_vectorstore()
-        existing = vs.get(where={"filename": filename})
-        existing_ids: Set[str] = set(existing.get("ids", []))
-
-        if not existing_ids:
-            return False
-
-        if pages:
-            expected_chunks = split_pages_into_chunks(pages, filename)
-            expected_ids = {
-                f"{doc.metadata['filename']}_p{doc.metadata['page']}_c{doc.metadata['chunk_index']}"
-                for doc in expected_chunks
-            }
-            # Only return True if every expected chunk ID is present
-            return existing_ids == expected_ids
-
-        return len(existing_ids) > 0
+        chroma_client.delete_collection(name=collection_name)
     except Exception:
-        return False
+        pass
+    return get_collection(client=chroma_client, collection_name=collection_name)
 
 
-# Backward-compatible alias
-is_paper_indexed = is_paper_fully_indexed
+def get_collection_inventory(
+    collection: Optional[chromadb.Collection] = None,
+    client: Optional[chromadb.api.ClientAPI] = None,
+    collection_name: str = COLLECTION_NAME,
+) -> Dict[str, List[Dict[str, Any]]]:
+    """Return an accurate inventory of all currently indexed papers."""
+    col = collection or get_collection(client=client, collection_name=collection_name)
+    data = col.get(include=["metadatas"])
+    metadatas = data.get("metadatas") or []
+
+    papers_by_id: Dict[str, Dict[str, Any]] = {}
+    for meta in metadatas:
+        if not meta:
+            continue
+        doc_id = str(meta.get("doc_id") or meta.get("filename") or "unknown.pdf")
+        paper_title = str(meta.get("paper_title") or doc_id)
+        page_num = int(meta.get("page") or 0)
+        stored_page_count = int(meta.get("page_count") or 0)
+
+        if doc_id not in papers_by_id:
+            papers_by_id[doc_id] = {
+                "doc_id": doc_id,
+                "paper_title": paper_title,
+                "page_count": stored_page_count,
+                "chunk_count": 0,
+                "_max_page": 0,
+            }
+
+        entry = papers_by_id[doc_id]
+        entry["chunk_count"] += 1
+        entry["_max_page"] = max(entry["_max_page"], page_num)
+        if stored_page_count > entry["page_count"]:
+            entry["page_count"] = stored_page_count
+
+    indexed_papers: List[Dict[str, Any]] = []
+    for doc_id in sorted(papers_by_id.keys()):
+        entry = papers_by_id[doc_id]
+        page_count = entry["page_count"] or entry["_max_page"]
+        indexed_papers.append(
+            {
+                "doc_id": entry["doc_id"],
+                "paper_title": entry["paper_title"],
+                "page_count": int(page_count),
+                "chunk_count": int(entry["chunk_count"]),
+            }
+        )
+
+    return {"indexed_papers": indexed_papers}
 
 
-def index_paper_chunks(
+def index_extracted_documents(
+    documents: Sequence[ExtractedDocument],
+    collection: Optional[chromadb.Collection] = None,
+    embedding_function: Optional[Any] = None,
+    force_reindex: bool = False,
+    chunk_size: int = 1000,
+    chunk_overlap: int = 180,
+    on_progress: Optional[Callable[[str, str, float], None]] = None,
+) -> Dict[str, Any]:
+    """Chunk, embed, and store multiple ExtractedDocument objects in ChromaDB."""
+    if not documents:
+        raise RAGError("No extracted PDF documents provided for indexing.")
+
+    col = collection or get_collection()
+    ef = embedding_function or get_embedding_function()
+    t0 = time.perf_counter()
+
+    def report(stage: str, message: str) -> None:
+        if on_progress:
+            on_progress(stage, message, time.perf_counter() - t0)
+
+    indexed_papers: List[Dict[str, Any]] = []
+    total_chunks_added = 0
+    skipped_papers = 0
+
+    for idx, doc in enumerate(documents, start=1):
+        report("chunking", f"[{idx}/{len(documents)}] Chunking '{doc.doc_id}'...")
+        chunks: List[PaperChunk] = chunk_extracted_document(
+            doc,
+            chunk_size=chunk_size,
+            chunk_overlap=chunk_overlap,
+        )
+        if not chunks:
+            raise RAGError(f"No readable text chunks produced for '{doc.doc_id}'.")
+
+        expected_ids = [c.chunk_id for c in chunks]
+        existing = col.get(where={"doc_id": doc.doc_id}, include=[])
+        existing_ids: Set[str] = set(existing.get("ids") or [])
+
+        if not force_reindex and existing_ids == set(expected_ids):
+            skipped_papers += 1
+            report(
+                "skip",
+                f"[{idx}/{len(documents)}] '{doc.doc_id}' already indexed ({len(chunks)} chunks).",
+            )
+            indexed_papers.append(
+                {
+                    "doc_id": doc.doc_id,
+                    "paper_title": doc.paper_title,
+                    "page_count": doc.page_count,
+                    "chunk_count": len(chunks),
+                    "status": "cached",
+                }
+            )
+            continue
+
+        if existing_ids:
+            col.delete(ids=list(existing_ids))
+
+        report(
+            "embedding",
+            f"[{idx}/{len(documents)}] Embedding {len(chunks)} chunks for '{doc.doc_id}'...",
+        )
+        texts = [c.text for c in chunks]
+        metadatas = [c.to_metadata() for c in chunks]
+        try:
+            vectors = ef.embed_documents(texts)
+        except EmbeddingError:
+            raise
+        except Exception as exc:
+            raise EmbeddingError(format_actionable_error(exc)) from exc
+
+        col.add(
+            ids=expected_ids,
+            documents=texts,
+            metadatas=metadatas,
+            embeddings=vectors,
+        )
+        total_chunks_added += len(chunks)
+        indexed_papers.append(
+            {
+                "doc_id": doc.doc_id,
+                "paper_title": doc.paper_title,
+                "page_count": doc.page_count,
+                "chunk_count": len(chunks),
+                "status": "indexed",
+            }
+        )
+
+    report("complete", f"Indexed {len(documents)} papers in {time.perf_counter() - t0:.1f}s.")
+    return {
+        "papers": indexed_papers,
+        "total_chunks_added": total_chunks_added,
+        "skipped_papers": skipped_papers,
+    }
+
+
+def index_papers(
+    files: Sequence[Union[Tuple[str, Union[bytes, str]], Any]],
+    collection: Optional[chromadb.Collection] = None,
+    embedding_function: Optional[Any] = None,
+    force_reindex: bool = False,
+    chunk_size: int = 1000,
+    chunk_overlap: int = 180,
+    on_progress: Optional[Callable[[str, str, float], None]] = None,
+) -> Dict[str, Any]:
+    """Extract and index multiple PDF files into ChromaDB."""
+    extracted_docs = extract_multiple_pdfs(files)
+    return index_extracted_documents(
+        documents=extracted_docs,
+        collection=collection,
+        embedding_function=embedding_function,
+        force_reindex=force_reindex,
+        chunk_size=chunk_size,
+        chunk_overlap=chunk_overlap,
+        on_progress=on_progress,
+    )
+
+
+def retrieve_across_papers(
+    query: str,
+    top_k_per_paper: int = 4,
+    collection: Optional[chromadb.Collection] = None,
+    embedding_function: Optional[Any] = None,
+    doc_ids: Optional[Sequence[str]] = None,
+) -> List[Dict[str, Any]]:
+    """Retrieve balanced evidence across every indexed paper in ChromaDB.
+
+    Queries ChromaDB separately for each indexed `doc_id` up to `top_k_per_paper`
+    so long papers never crowd out shorter papers, deduplicates by `chunk_id`,
+    and attaches strict source citations.
+    """
+    if not query or not query.strip():
+        return []
+
+    col = collection or get_collection()
+    inventory = get_collection_inventory(collection=col)["indexed_papers"]
+    if not inventory:
+        return []
+
+    chunk_counts = {item["doc_id"]: item["chunk_count"] for item in inventory}
+    target_doc_ids = (
+        [d for d in doc_ids if d in chunk_counts]
+        if doc_ids is not None
+        else [item["doc_id"] for item in inventory]
+    )
+    if not target_doc_ids:
+        return []
+
+    ef = embedding_function or get_embedding_function()
+    try:
+        query_vector = ef.embed_query(query.strip())
+    except EmbeddingError:
+        raise
+    except Exception as exc:
+        raise RetrievalError(f"Failed to embed retrieval query: {format_actionable_error(exc)}") from exc
+
+    results: List[Dict[str, Any]] = []
+    seen_chunk_ids: Set[str] = set()
+
+    for doc_id in target_doc_ids:
+        available = chunk_counts.get(doc_id, 0)
+        if available <= 0:
+            continue
+        n_results = min(max(1, int(top_k_per_paper)), available)
+
+        try:
+            raw = col.query(
+                query_embeddings=[query_vector],
+                n_results=n_results,
+                where={"doc_id": doc_id},
+                include=["documents", "metadatas", "distances"],
+            )
+        except Exception as exc:
+            raise RetrievalError(
+                f"Vector retrieval failed for '{doc_id}': {format_actionable_error(exc)}"
+            ) from exc
+
+        ids_list = (raw.get("ids") or [[]])[0]
+        docs_list = (raw.get("documents") or [[]])[0]
+        metas_list = (raw.get("metadatas") or [[]])[0]
+        dists_list = (raw.get("distances") or [[]])[0]
+
+        for idx, text in enumerate(docs_list):
+            meta = metas_list[idx] if idx < len(metas_list) and metas_list[idx] else {}
+            chunk_id = str(meta.get("chunk_id") or (ids_list[idx] if idx < len(ids_list) else f"{doc_id}_{idx}"))
+            if chunk_id in seen_chunk_ids:
+                continue
+            seen_chunk_ids.add(chunk_id)
+
+            paper_title = str(meta.get("paper_title") or doc_id)
+            page = int(meta.get("page") or 1)
+            section = str(meta.get("section") or "General")
+            dist = float(dists_list[idx]) if idx < len(dists_list) and dists_list[idx] is not None else 1.0
+            score = round(max(0.0, 1.0 - dist), 4)
+
+            results.append(
+                {
+                    "doc_id": doc_id,
+                    "paper_title": paper_title,
+                    "page": page,
+                    "section": section,
+                    "chunk_id": chunk_id,
+                    "text": text,
+                    "score": score,
+                    "citation": format_citation(paper_title, doc_id, page, section),
+                }
+            )
+
+    return results
+
+
+def format_evidence_for_prompt(evidence: Sequence[Dict[str, Any]]) -> str:
+    """Format structured retrieved evidence records for LLM prompts."""
+    if not evidence:
+        return ""
+    blocks = []
+    for item in evidence:
+        citation = item.get("citation") or format_citation(
+            item.get("paper_title", ""),
+            item.get("doc_id", ""),
+            item.get("page", 1),
+            item.get("section", "General"),
+        )
+        score = item.get("score", 0.0)
+        blocks.append(f"{citation} (relevance={score:.3f})\n{item.get('text', '').strip()}")
+    return "\n\n---\n\n".join(blocks)
+
+
+def split_pages_into_chunks(
     pages: List[ExtractedPage],
     filename: str,
-    vectorstore: Optional[Chroma] = None,
-    force_reindex: bool = False,
-    on_progress: Optional[Callable[[str, str, float, Optional[Dict[str, Any]]], None]] = None,
-    start_time: Optional[float] = None,
-) -> int:
-    """Split and embed a research paper into ChromaDB with deduplication and progress updates.
-
-    If the paper is already fully indexed and force_reindex is False, embedding is skipped.
-    If partial/incomplete indexing from a previous aborted attempt is detected, the partial
-    chunks are purged before clean re-indexing.
-
-    Args:
-        pages: List of ExtractedPage objects.
-        filename: Name of the uploaded PDF file.
-        vectorstore: Optional Chroma vector store instance.
-        force_reindex: If True, re-indexes even if already verified.
-        on_progress: Optional progress callback (stage, message, elapsed_time, extra_info).
-        start_time: Optional reference start timestamp for elapsed time tracking.
-
-    Returns:
-        Number of chunks indexed.
-    """
-    t0 = start_time or time.perf_counter()
-
-    def report(stage: str, msg: str, extra: Optional[Dict[str, Any]] = None):
-        if on_progress:
-            elapsed = time.perf_counter() - t0
-            on_progress(stage, msg, elapsed, extra or {})
-
-    if not pages:
-        raise RAGError(f"No pages extracted from '{filename}' to index.")
-
-    vs = vectorstore or get_vectorstore()
-
-    # 1. Check existing index state
-    existing = vs.get(where={"filename": filename})
-    existing_ids = set(existing.get("ids", []))
-
-    # Compute expected chunks
-    report("chunking", f"Stage 2/5 · Splitting {len(pages)} pages into overlapping chunks...")
-    documents = split_pages_into_chunks(pages, filename)
-    if not documents:
-        raise RAGError(f"No readable text content found in '{filename}' to generate chunks.")
-
-    expected_ids = {
-        f"{doc.metadata['filename']}_p{doc.metadata['page']}_c{doc.metadata['chunk_index']}"
-        for doc in documents
-    }
-    chunk_count = len(documents)
-    report(
-        "chunking",
-        f"Stage 2/5 · Created {chunk_count} overlapping chunks with 1-based page metadata.",
-        {"chunk_count": chunk_count},
+    paper_title: Optional[str] = None,
+    chunk_size: int = 1000,
+    chunk_overlap: int = 180,
+) -> List[PaperChunk]:
+    """Compatibility helper to chunk ExtractedPage objects into PaperChunk instances."""
+    doc = ExtractedDocument(
+        doc_id=os.path.basename(filename) or "document.pdf",
+        paper_title=paper_title or os.path.splitext(os.path.basename(filename))[0],
+        page_count=len(pages),
+        pages=pages,
     )
-
-    # Check if already fully indexed
-    if not force_reindex and existing_ids == expected_ids:
-        report(
-            "index_check",
-            f"Stage 3/5 · Paper is already fully indexed in ChromaDB ({chunk_count} chunks verified). Skipping embedding.",
-            {"chunk_count": chunk_count, "skipped_embedding": True},
-        )
-        return chunk_count
-
-    # If partial chunks exist from a previously interrupted attempt, purge them first
-    if existing_ids:
-        report(
-            "cleanup",
-            f"Detected incomplete indexing ({len(existing_ids)}/{chunk_count} chunks). Purging partial index before clean re-embedding...",
-            {"partial_count": len(existing_ids)},
-        )
-        vs.delete(ids=list(existing_ids))
-
-    # 2. Embed and store all chunks
-    chunk_ids = [
-        f"{doc.metadata['filename']}_p{doc.metadata['page']}_c{doc.metadata['chunk_index']}"
-        for doc in documents
-    ]
-
-    report(
-        "embedding",
-        f"Stage 3/5 · Embedding and storing {chunk_count} chunks with Gemini ({settings.gemini_embedding_model})...",
-        {"chunk_count": chunk_count},
-    )
-
-    t_emb_start = time.perf_counter()
-    try:
-        vs.add_documents(documents, ids=chunk_ids)
-    except Exception as exc:
-        actionable = format_actionable_error(exc)
-        raise EmbeddingError(f"Embedding failed: {actionable}") from exc
-
-    emb_duration = time.perf_counter() - t_emb_start
-    report(
-        "embedding",
-        f"Stage 3/5 · Successfully embedded and indexed {chunk_count} chunks in ChromaDB ({emb_duration:.1f}s).",
-        {"chunk_count": chunk_count, "embedding_duration": emb_duration},
-    )
-
-    return chunk_count
-
-
-def retrieve_relevant_chunks(
-    query: str,
-    filename: str,
-    k: int = 4,
-    vectorstore: Optional[Chroma] = None,
-) -> List[Document]:
-    """Retrieve top-k relevant chunks scoped strictly to the specified paper.
-
-    Args:
-        query: The user question.
-        filename: The active paper filename to scope retrieval.
-        k: Maximum number of relevant chunks to retrieve.
-        vectorstore: Optional Chroma instance.
-
-    Returns:
-        List of relevant Document objects from the target paper.
-    """
-    vs = vectorstore or get_vectorstore()
-
-    try:
-        results = vs.similarity_search(
-            query=query,
-            k=k,
-            filter={"filename": filename},
-        )
-        return results
-    except Exception as exc:
-        actionable = format_actionable_error(exc)
-        raise RetrievalError(f"Vector retrieval failed: {actionable}") from exc
-
-
-def format_context_for_prompt(chunks: List[Document]) -> str:
-    """Format retrieved document chunks with clear page labels for LLM context."""
-    if not chunks:
-        return ""
-
-    formatted_sections = []
-    for chunk in chunks:
-        page_num = chunk.metadata.get("page", "?")
-        passage = f"[Page {page_num}]:\n{chunk.page_content.strip()}"
-        formatted_sections.append(passage)
-
-    return "\n\n---\n\n".join(formatted_sections)
-
-
-def answer_paper_question(
-    question: str,
-    filename: str,
-    pages: Optional[List[ExtractedPage]] = None,
-    k: int = 4,
-    vectorstore: Optional[Chroma] = None,
-    on_progress: Optional[Callable[[str, str, float, Optional[Dict[str, Any]]], None]] = None,
-) -> Dict[str, Any]:
-    """Execute the full Grounded RAG workflow with granular stage progress tracking:
-    1. Check ChromaDB paper index status (Stage 1).
-    2. Split pages into overlapping chunks (Stage 2, if unindexed).
-    3. Embed and store chunks with Gemini RETRIEVAL_DOCUMENT (Stage 3, if unindexed).
-    4. Retrieve relevant excerpts scoped to this paper using RETRIEVAL_QUERY (Stage 4).
-    5. Synthesize grounded answer via Gemini LCEL chain with timeout (Stage 5).
-
-    Returns:
-        Dictionary containing 'answer', 'sources' (list of Document), and 'context'.
-    """
-    start_time = time.perf_counter()
-
-    def report(stage: str, msg: str, extra: Optional[Dict[str, Any]] = None):
-        if on_progress:
-            elapsed = time.perf_counter() - start_time
-            on_progress(stage, msg, elapsed, extra or {})
-
-    vs = vectorstore or get_vectorstore()
-
-    # Stage 1: Check paper index
-    report("check_index", f"Stage 1/5 · Checking ChromaDB index for '{filename}'...")
-    fully_indexed = is_paper_fully_indexed(filename, pages=pages, vectorstore=vs)
-
-    if not fully_indexed:
-        if not pages:
-            raise RAGError(f"Paper '{filename}' is not indexed and no page data was supplied.")
-        # Stages 2 & 3: Chunk and embed
-        index_paper_chunks(
-            pages=pages,
-            filename=filename,
-            vectorstore=vs,
-            force_reindex=False,
-            on_progress=on_progress,
-            start_time=start_time,
-        )
-    else:
-        # Retrieve existing count for reporting
-        existing = vs.get(where={"filename": filename})
-        chunk_count = len(existing.get("ids", []))
-        report(
-            "check_index",
-            f"Stage 1/5 · Paper is already fully indexed in ChromaDB ({chunk_count} chunks verified). Skipping embedding.",
-            {"chunk_count": chunk_count, "skipped_embedding": True},
-        )
-
-    # Stage 4: Retrieve relevant passages
-    report("retrieval", f"Stage 4/5 · Retrieving top {k} relevant passages from '{filename}'...")
-    chunks = retrieve_relevant_chunks(query=question, filename=filename, k=k, vectorstore=vs)
-
-    if not chunks:
-        report("retrieval", "Stage 4/5 · No matching passages found in the paper.")
-        return {
-            "answer": "The paper excerpts retrieved do not contain sufficient evidence to answer this question.",
-            "sources": [],
-            "context": "",
-        }
-
-    unique_pages = sorted(list(set(c.metadata.get("page", 1) for c in chunks)))
-    pages_str = ", ".join(f"p.{p}" for p in unique_pages)
-    report(
-        "retrieval",
-        f"Stage 4/5 · Retrieved {len(chunks)} relevant excerpts across {pages_str}.",
-        {"source_count": len(chunks), "pages": unique_pages},
-    )
-
-    # Stage 5: Format context and generate answer
-    context = format_context_for_prompt(chunks)
-    report("generation", f"Stage 5/5 · Synthesizing grounded answer using Gemini ({settings.gemini_model})...")
-
-    chain = build_paper_qa_chain()
-    try:
-        answer = chain.invoke({"context": context, "question": question})
-    except Exception as exc:
-        actionable = format_actionable_error(exc)
-        raise GenerationError(actionable) from exc
-
-    total_elapsed = time.perf_counter() - start_time
-    report(
-        "complete",
-        f"Complete · Grounded answer synthesized in {total_elapsed:.1f}s.",
-        {"total_elapsed": total_elapsed},
-    )
-
-    return {
-        "answer": answer,
-        "sources": chunks,
-        "context": context,
-        "total_elapsed": total_elapsed,
-    }
+    return chunk_extracted_document(doc, chunk_size=chunk_size, chunk_overlap=chunk_overlap)

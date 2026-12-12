@@ -46,22 +46,19 @@ def normalize_embedding_model_name(emb_name: Optional[str]) -> str:
 
 def get_secret(name: str, default: Optional[str] = None) -> Optional[str]:
     """Read a setting from Streamlit session state, Streamlit secrets, or environment variables."""
-    # 1. Check Streamlit session state (user-provided in UI)
+    # 1. Check Streamlit session state / secrets only when running inside a Streamlit runtime
     try:
         import streamlit as st
-        if hasattr(st, "session_state"):
-            session_val = st.session_state.get(f"user_{name.lower()}") or st.session_state.get(name)
-            if session_val and str(session_val).strip() and str(session_val).strip() != "your_gemini_api_key_here":
-                return str(session_val).strip()
-    except Exception:
-        pass
+        from streamlit.runtime import exists as st_runtime_exists
 
-    # 2. Check Streamlit deployment secrets
-    try:
-        import streamlit as st
-        val = st.secrets.get(name)
-        if val and str(val).strip() and str(val).strip() not in ("your_gemini_api_key_here", "replace-with-your-gemini-api-key"):
-            return str(val).strip()
+        if st_runtime_exists():
+            if hasattr(st, "session_state"):
+                session_val = st.session_state.get(f"user_{name.lower()}") or st.session_state.get(name)
+                if session_val and str(session_val).strip() and str(session_val).strip() != "your_gemini_api_key_here":
+                    return str(session_val).strip()
+            val = st.secrets.get(name)
+            if val and str(val).strip() and str(val).strip() not in ("your_gemini_api_key_here", "replace-with-your-gemini-api-key"):
+                return str(val).strip()
     except Exception:
         pass
 

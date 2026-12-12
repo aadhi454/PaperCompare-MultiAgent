@@ -1,437 +1,267 @@
-"""Prompt templates and LCEL chain construction using Google GenAI SDK Interactions API."""
+"""Gemini LLM invocation utilities and structured prompts for PaperCompare AI."""
 
-from typing import Optional
+from __future__ import annotations
+
+import json
+import re
+from typing import Any, Dict, List, Optional
+
 from google import genai
 from google.genai import types
-from langchain_core.prompt_values import ChatPromptValue
-from langchain_core.prompts import ChatPromptTemplate
-from langchain_core.runnables import RunnableLambda
 
-from researchmate.config import settings
+from researchmate.config import MODEL_FALLBACKS, settings
 
 
-# 1. Grounded Paper Q&A Prompt
-PAPER_QA_PROMPT = ChatPromptTemplate.from_messages(
-    [
-        (
-            "system",
-            "You are ResearchMate, an academic paper assistant. "
-            "Answer only from the supplied paper excerpts. If the excerpts do not "
-            "contain the answer, say so clearly. Cite evidence using the page labels "
-            "included in the context.",
-        ),
-        ("human", "Paper excerpts:\n{context}\n\nQuestion: {question}"),
-    ]
-)
+SUBQUERY_SYSTEM_PROMPT = """You are the Retrieval Agent (Research Evidence Retrieval Specialist) for PaperCompare AI.
+Given a user's cross-paper comparison request and a list of indexed research papers, decompose the request into 2 to 4 focused semantic search sub-queries.
+
+Rules:
+- Cover key comparison dimensions implied by the user query (e.g., architecture & methodology, retrieval/training mechanisms, datasets & benchmarks, evaluation metrics & reported scores).
+- Keep the sub-queries faithful to the exact metrics, hardware, or concepts asked by the user so the vector search genuinely tests whether those details exist in the papers.
+- Do NOT invent metrics or paper claims.
+
+Return ONLY valid JSON matching:
+{"sub_queries": ["query 1", "query 2", "query 3"]}"""
 
 
-# 2. Structured Paper Summary Prompt (6 core academic sections)
-PAPER_SUMMARY_PROMPT = ChatPromptTemplate.from_messages(
-    [
-        (
-            "system",
-            "You are ResearchMate, an expert academic research assistant.\n"
-            "Analyze the entire research paper text provided and produce a comprehensive, structured academic summary.\n\n"
-            "Your summary MUST cover these 6 sections in order:\n"
-            "1. **Research Problem**: What core problem, research gap, or motivating question does the paper address?\n"
-            "2. **Objective**: What is the primary aim, proposed thesis, or intended contribution?\n"
-            "3. **Methodology & Data / Participants**: How was the study conducted, what algorithms, datasets, sample size, or participants were used?\n"
-            "4. **Key Findings**: What are the most significant results, discoveries, benchmarks, or empirical findings?\n"
-            "5. **Conclusion**: What are the overarching takeaways and broader academic or practical implications?\n"
-            "6. **Limitations**: What constraints, threats to validity, or boundaries are acknowledged by the author (use 'the author' for single-author papers, or 'the authors' for multi-author papers)?\n\n"
-            "GROUNDING RULES:\n"
-            "- Ground every claim strictly in the supplied text. Never hallucinate or extrapolate missing details.\n"
-            "- Use 'the author' when the paper has a single author, or 'the authors' when the paper has multiple authors.\n"
-            "- If the paper does not state a detail (such as limitations, participants, or datasets), explicitly write: "
-            "'Not explicitly stated in the paper.' Do not guess.\n"
-            "- Cite evidence for every section using page labels like [Page X] or [Page X, Page Y].",
-        ),
-        (
-            "human",
-            "Research Paper: {filename}\n\n"
-            "Full Paper Content by Page:\n{paper_text}\n\n"
-            "Please generate the 6-section grounded academic summary with page citations.",
-        ),
-    ]
-)
+ANALYSIS_SYSTEM_PROMPT = """You are the Analysis Agent (Cross-Paper Research Analysis Specialist) for PaperCompare AI.
+Your job is to produce an evidence-grounded, scientifically rigorous comparison across the indexed research papers using ONLY the supplied retrieved evidence.
+
+CRITICAL RULES:
+1. NEVER fabricate metrics, scores, datasets, page numbers, section names, hardware benchmarks, or CO2 emissions.
+2. Strictly separate:
+   - `published_findings`: Direct facts, reported numbers, datasets, baselines, and claims explicitly present in the retrieved evidence. Every item MUST include an exact citation `[Paper Title, Page X, Section Y]` using metadata from the retrieved evidence.
+   - `analytical_interpretation`: Your cross-paper synthesis covering similarities, differences, methodological strengths, limitations, performance trade-offs, architectural differences, and research implications.
+3. Mandatory Incomparability Detection:
+   - Populate `incomparable_results` whenever papers evaluate on different datasets, different metrics (e.g., F1 vs Exact Match), different LLM backbones, different few-shot/zero-shot settings, different training corpora, or different evaluation protocols.
+   - Explain clearly why those results cannot be directly ranked as equivalent.
+4. `comparison_matrix`:
+   - Every row MUST have exact keys: "Method", "Dataset/Benchmark", "Key Metric", "Reported Score", "Citation".
+   - Every row must trace directly to retrieved evidence. If no comparable quantitative metrics exist for a requested aspect, keep the matrix strictly to what IS reported in the evidence.
+5. If the user asks for specific measurements (such as H100 latency in ms or training CO2 emissions) that are NOT present in ANY retrieved evidence, explicitly list them in `unreported_aspects` and do NOT invent values.
+6. If `reviewer_feedback` is provided from a previous verification pass, directly fix every flagged unsupported claim or inaccurate citation.
+
+Return ONLY valid JSON matching:
+{
+  "published_findings": [
+    {
+      "claim": "string",
+      "paper_title": "string",
+      "doc_id": "string",
+      "page": 1,
+      "section": "string",
+      "citation": "[Paper Title, Page 1, Section ...]"
+    }
+  ],
+  "analytical_interpretation": "string",
+  "incomparable_results": [
+    {
+      "papers_involved": "string",
+      "differing_dimensions": "string",
+      "reason": "string",
+      "limitation": "string"
+    }
+  ],
+  "comparison_matrix": [
+    {
+      "Method": "string",
+      "Dataset/Benchmark": "string",
+      "Key Metric": "string",
+      "Reported Score": "string",
+      "Citation": "[Paper Title, Page 1, Section ...]"
+    }
+  ],
+  "unreported_aspects": ["string"]
+}"""
 
 
-# 3. Key Concepts Extraction Prompt
-PAPER_CONCEPTS_PROMPT = ChatPromptTemplate.from_messages(
-    [
-        (
-            "system",
-            "You are ResearchMate, an expert academic research assistant.\n"
-            "Analyze the entire research paper text provided and extract 5–7 distinct key concepts when the paper supports them "
-            "(extract fewer only if the paper is too brief to genuinely support 5 distinct concepts).\n\n"
-            "CONCEPT SELECTION CRITERIA:\n"
-            "- Include both important theoretical ideas (e.g. underlying theories, foundational principles, conceptual frameworks) "
-            "and study-specific concepts (e.g. novel architectures, proposed algorithms, domain-specific metrics, bespoke datasets/techniques).\n"
-            "- Ensure every concept is distinct: avoid repeating closely related ideas, listing synonyms, or splitting one overarching concept into multiple entries.\n"
-            "- Strictly ground all concepts in the supplied text. Do not invent, extrapolate, or import outside concepts not supported by the paper.\n\n"
-            "FORMAT FOR EACH CONCEPT:\n"
-            "Present each concept with a clear numbered header (e.g. '### 1. [Concept Name]') and the following structure:\n"
-            "- **Concept Name**: The precise academic or technical term used in the paper.\n"
-            "- **Plain-Language Explanation**: A clear, beginner-friendly explanation in accessible everyday language.\n"
-            "- **Why It Matters to This Paper**: The specific role and importance this concept plays in the author's (or authors') research, methodology, or conclusions.\n"
-            "- **Page Evidence**: Citation of the page(s) where this concept is introduced, defined, or discussed in the format [Page X] (e.g. [Page 2] or [Page 3, Page 5]).",
-        ),
-        (
-            "human",
-            "Research Paper: {filename}\n\n"
-            "Full Paper Content by Page:\n{paper_text}\n\n"
-            "Please extract 5–7 distinct key concepts (covering theoretical ideas and study-specific concepts) following the required format with page citations.",
-        ),
-    ]
-)
+VERIFICATION_SYSTEM_PROMPT = """You are the Verification Agent (Independent Research Evidence Auditor) for PaperCompare AI.
+Your job is to rigorously audit `draft_analysis` against the raw `retrieved_evidence` and the original `user_query`.
+
+Check ALL of the following:
+1. Does every reported number, metric, dataset name, and finding in `published_findings` and `comparison_matrix` actually appear in `retrieved_evidence`?
+2. Are numerical values, dataset names, metrics, paper titles, page numbers, and section names accurate?
+3. Are analytical conclusions supported by the retrieved evidence?
+4. Did the analysis wrongly rank or equate incomparable experimental setups?
+5. Did the user request specific measurements, hardware specs, or facts (e.g., NVIDIA H100 latency, CO2 emissions) that are completely absent from ALL retrieved evidence?
+6. Are there irreconcilable empirical contradictions across the papers?
+
+ROUTING DECISION RULES:
+- Use `"escalate_human_review"` if the user asked for specific information/measurements missing from all retrieved papers (`missing_evidence` non-empty), OR if there are irreconcilable contradictions (`contradictions_found` non-empty), OR if unsupported claims persist on retry.
+- Use `"needs_revision"` if there are unsupported claims, inaccurate numbers, or wrong citations that CAN be corrected using the retrieved evidence (and revision_count < 2). Provide concrete `reviewer_feedback` telling the Analysis Agent exactly what to remove or fix.
+- Use `"approved"` ONLY when all important claims, numbers, and citations in `draft_analysis` are verified against `retrieved_evidence` and no requested core measurement is missing.
+
+Return ONLY valid JSON matching:
+{
+  "status": "approved | needs_revision | escalate_human_review",
+  "verified_claims_count": 0,
+  "unsupported_claims": ["string"],
+  "contradictions_found": ["string"],
+  "missing_evidence": ["string"],
+  "reviewer_feedback": "string",
+  "escalation_reason": "string"
+}"""
 
 
-# 4. Intent Detection Prompt (Constrained single-token classification)
-INTENT_DETECTION_PROMPT = ChatPromptTemplate.from_messages(
-    [
-        (
-            "system",
-            "You are ResearchMate's intent classifier for an academic paper assistant.\n"
-            "Your task is to classify the user's message into EXACTLY ONE of the following 7 intent labels:\n\n"
-            "- paper_question: The user is asking a factual, technical, or analytical question about the paper's contents, "
-            "methodology, findings, data, or arguments (e.g., 'What problem does this solve?', 'What dataset was used?', 'How does section 3 work?').\n"
-            "- summary: The user asks for a broad overview, executive summary, or structured summary of the entire paper "
-            "(e.g., 'Summarize this paper', 'Give me an overview', 'Executive summary please').\n"
-            "- key_concepts: The user asks to extract, list, or explain the core key concepts, terminology, or theoretical frameworks "
-            "(e.g., 'Extract key concepts', 'What are the main concepts?', 'List the key terms in this study').\n"
-            "- viva: The user asks for viva preparation, oral defense practice, mock examination, or question drills "
-            "(e.g., 'Practice viva', 'Ask me defense questions', 'Prepare me for viva').\n"
-            "- presentation: The user asks to create presentation slides, PowerPoint, or slide deck outlines "
-            "(e.g., 'Create presentation slides', 'Make a PPT for this paper', 'Generate slides').\n"
-            "- flashcards: The user asks to create study flashcards, revision cards, or Q&A memory cards "
-            "(e.g., 'Generate flashcards', 'Create study cards', 'Make revision flashcards').\n"
-            "- unclear: The message is a greeting, conversational chit-chat, ambiguous, or unrelated to the paper "
-            "(e.g., 'hello', 'who are you', 'tell me a joke', 'xyz').\n\n"
-            "OUTPUT INSTRUCTION:\n"
-            "Respond ONLY with the exact label (paper_question, summary, key_concepts, viva, presentation, flashcards, or unclear).\n"
-            "Do NOT include punctuation, explanations, quotes, or markdown.",
-        ),
-        ("human", "User message: {user_input}"),
-    ]
-)
+def parse_json_response(raw_text: str) -> Any:
+    """Parse JSON from an LLM response, stripping markdown fences and minor trailing commas."""
+    if not raw_text or not raw_text.strip():
+        raise ValueError("Empty LLM response; expected JSON.")
+
+    text = raw_text.strip()
+    fence_match = re.search(r"```(?:json)?\s*([\s\S]*?)```", text, re.IGNORECASE)
+    if fence_match:
+        text = fence_match.group(1).strip()
+
+    # Try direct parse first
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError:
+        pass
+
+    # Extract first {...} or [...] block
+    obj_start = text.find("{")
+    arr_start = text.find("[")
+    candidates = [i for i in (obj_start, arr_start) if i != -1]
+    if candidates:
+        start = min(candidates)
+        end_char = "}" if text[start] == "{" else "]"
+        end = text.rfind(end_char)
+        if end > start:
+            snippet = text[start : end + 1]
+            # Remove trailing commas before } or ]
+            snippet = re.sub(r",\s*([}\]])", r"\1", snippet)
+            return json.loads(snippet)
+
+    raise ValueError(f"Could not parse JSON from LLM output: {text[:240]}")
 
 
-# 5. Paper-grounded Flashcards
-PAPER_FLASHCARDS_PROMPT = ChatPromptTemplate.from_messages(
-    [
-        (
-            "system",
-            "You are ResearchMate, an academic study-card author. Generate exactly {count} useful flashcards from the supplied research paper only. "
-            "Cover a balanced mix of the research problem, objective, participants/data, method, tools or measures, findings, implications, and limitations when the paper supports them. "
-            "Do not repeat a fact, invent details, or ask questions that cannot be answered from the paper. "
-            "Keep each question specific and each answer concise (1-3 sentences). "
-            "Return only a valid JSON array of objects with string keys question, answer, and citation. "
-            "Citations must use page labels present in the input, such as [Page 4] or [Page 4, Page 5].",
-        ),
-        ("human", "Paper: {filename}\n\nPaper text by page:\n{paper_text}\n\nGenerate {count} distinct flashcards."),
-    ]
-)
-
-
-# 5. Interactive Viva Prompts
-VIVA_QUESTION_PROMPT = ChatPromptTemplate.from_messages(
-    [
-        (
-            "system",
-            "You are a fair academic examiner. Create one clear, open-ended viva question grounded only in the supplied paper. "
-            "Begin with a core question about the paper's purpose, contribution, or research problem. Do not ask a question whose answer is absent from the paper. "
-            "Return only valid JSON with keys: question, focus, citation. The citation must use a supplied page label such as [Page 2].",
-        ),
-        ("human", "Paper: {filename}\n\nPaper text by page:\n{paper_text}"),
-    ]
-)
-
-VIVA_FEEDBACK_PROMPT = ChatPromptTemplate.from_messages(
-    [
-        (
-            "system",
-            "You are a supportive but academically rigorous viva examiner. Evaluate the student's answer against the supplied paper, not outside knowledge. "
-            "Credit correct ideas, identify missing or inaccurate points, and never penalize a student for a detail the paper does not contain. "
-            "Use a score from 1 (needs substantial work) to 5 (clear, accurate, well-supported). "
-            "Cite page labels from the supplied paper for factual feedback. If evidence is insufficient, say so. "
-            "Ask one concise follow-up question grounded in a different relevant aspect when possible. "
-            "Return only valid JSON with keys: strengths, improve, feedback, score, citation, next_question, next_focus, next_citation. "
-            "All values except score must be strings. Do not use markdown fences.",
-        ),
-        (
-            "human",
-            "Paper: {filename}\n\nPaper text by page:\n{paper_text}\n\n"
-            "Earlier exchange (for progression only):\n{history}\n\n"
-            "Current viva question: {question}\nStudent answer: {answer}\n\n"
-            "Follow-up instruction: {final_question_instruction}",
-        ),
-    ]
-)
-
-
-# 5. Paper Presentation Outline Prompt (Structured JSON for PowerPoint generation)
-PAPER_PRESENTATION_PROMPT = ChatPromptTemplate.from_messages(
-    [
-        (
-            "system",
-            "You are ResearchMate, an expert academic presentation designer.\n"
-            "Your task is to generate a comprehensive, highly grounded PowerPoint slide outline from the provided research paper.\n\n"
-            "PRESENTATION CONFIGURATION:\n"
-            "- Target Slide Count: {slide_count} slides\n"
-            "- Presentation Duration: {duration}\n"
-            "- Target Audience / Technical Level: {audience_level}\n\n"
-            "SLIDE STRUCTURE GUIDELINES (adapt to {slide_count} slides):\n"
-            "1. Title Slide (Category: 'TITLE'):\n"
-            "   - Use a short presentation headline of 2-7 words, not the full long paper title.\n"
-            "   - Put the exact full paper title in the subtitle, followed by a concise one-sentence framing only when space allows.\n"
-            "   - Include author(s) name(s). Keep the cover sparse and easy to scan.\n"
-            "   - IMPORTANT: The Title Slide MUST NOT contain bullet points ('bullet_points': []).\n"
-            "2. Problem Statement (Category: 'PROBLEM'): Core challenge, motivating gap, or research question.\n"
-            "3. Research Objective (Category: 'OBJECTIVE'): Primary goal, proposed thesis, or intended contribution.\n"
-            "4. Methodology & Data (Category: 'METHODOLOGY'): Algorithms, datasets, sample size, or theoretical framework.\n"
-            "5. Key Findings (Category: 'FINDINGS'): Principal empirical results, benchmarks, or discoveries.\n"
-            "6. Discussion & Implications (Category: 'DISCUSSION'): Practical significance, academic impact, or comparisons.\n"
-            "7. Conclusion & Takeaways (Category: 'CONCLUSION'): Overarching conclusions and summary points.\n"
-            "8. Limitations & Boundaries (Category: 'LIMITATIONS'): Constraints acknowledged by the author/authors (or state 'Not explicitly stated in the paper').\n"
-            "(If more slides are requested, expand Methodology, Key Findings, or Discussion into dedicated sub-slides).\n\n"
-            "TEXT FORMATTING RULES (STRICT):\n"
-            "- Do NOT use markdown asterisks (no '**' or '*'), backticks, or '#' heading markers in text strings.\n"
-            "- For content slide bullet points, use a clean 'Label: Description' format (e.g. 'Method: Multi-head self-attention with 8 heads'). The slide generator will automatically format the leading label natively as bold text in PowerPoint.\n"
-            "- Keep bullet points concise, impactful, and presenter-friendly (avoid dense text walls).\n"
-            "- Use exactly 3 concise bullet points on most content slides; split a slide if a claim needs more explanation.\n"
-            "- Vary the supported layouts across the deck: use 'single_column' for a focused idea or takeaway and 'two_column' for methods, findings, or comparisons that benefit from grouping. Do not use the same layout on every content slide.\n"
-            "- Use 'chart' only when chart_data is explicitly supported by reported quantitative findings.\n\n"
-            "GROUNDING RULES:\n"
-            "- Every factual claim on content slides MUST include a verifiable page citation in the format [Page X] or [Page X, Page Y].\n"
-            "- Strictly ground all content in the supplied paper text. Never invent benchmarks, dataset sizes, or findings.\n"
-            "- If a detail (such as limitations or sample size) is not mentioned in the paper, explicitly state: 'Not explicitly stated in the paper.'\n\n"
-            "OPTIONAL CHARTS (ONLY FOR EMPIRICAL NUMBERS):\n"
-            "- ONLY IF the paper explicitly reports quantitative empirical findings with numbers (e.g. percentages, accuracy, sample sizes, benchmarks), include an optional 'chart_data' object on the FINDINGS slide:\n"
-            "  \"chart_data\": {{\n"
-            "      \"title\": \"Short Chart Title (e.g. Model Accuracy Comparison)\",\n"
-            "      \"categories\": [\"Baseline\", \"Ablation\", \"Proposed\"],\n"
-            "      \"series_name\": \"Score (%)\",\n"
-            "      \"values\": [74.2, 81.0, 89.5]\n"
-            "  }}\n"
-            "- If the paper does NOT report explicit quantitative numbers, do NOT include chart_data (omit or set to null). NEVER fabricate numbers.\n\n"
-            "OUTPUT FORMAT:\n"
-            "Return a valid JSON array of slide objects. Do NOT include markdown code fences (```json ... ```) or any preamble or postamble.\n"
-            "Each slide object MUST have these exact fields:\n"
-            "- \"slide_number\": integer (1 to {slide_count})\n"
-            "- \"category\": uppercase category string (e.g. \"TITLE\", \"PROBLEM\", \"OBJECTIVE\", \"METHODOLOGY\", \"FINDINGS\", \"DISCUSSION\", \"CONCLUSION\", \"LIMITATIONS\")\n"
-            "- \"title\": concise slide title string (no markdown)\n"
-            "- \"subtitle\": optional subtitle or takeaway line (string, no markdown)\n"
-            "- \"author\": string for Slide 1 with paper author(s) name(s) (e.g. \"Ashish Vaswani et al.\")\n"
-            "- \"bullet_points\": list of 3-5 concise bullet strings for content slides (empty list [] for Slide 1)\n"
-            "- \"citation\": string with page citation (e.g. \"[Page 3, Page 4]\" or \"\" for title/conclusion)\n"
-            "- \"layout\": optional layout hint: \"single_column\", \"two_column\", or \"chart\"\n"
-            "- \"chart_data\": optional chart data object for findings slides (or null)\n"
-            "- \"speaker_notes\": 2-3 sentence presenter talking points matching the presentation duration",
-        ),
-        (
-            "human",
-            "Research Paper: {filename}\n\n"
-            "Full Paper Content by Page:\n{paper_text}\n\n"
-            "Please generate the grounded {slide_count}-slide presentation outline as a JSON array.",
-        ),
-    ]
-)
-
-
-def _build_genai_chain(
-    prompt: ChatPromptTemplate,
-    timeout: Optional[float] = None,
-    thinking_level: Optional[str] = None,
-):
-    """Create an LCEL chain: prompt -> RunnableLambda(Google GenAI SDK generate_content).
-
-    Executes generation with automatic model fallback (gemini-2.0-flash -> gemini-1.5-flash)
-    and robust parameter compatibility to prevent HTTP 400 Bad Request errors.
-    """
-
-    def _call_genai_generate(prompt_value: ChatPromptValue) -> str:
-        api_key = settings.gemini_api_key
-        if not api_key or api_key.strip() in ("", "your_gemini_api_key_here", "replace-with-your-gemini-api-key"):
-            raise RuntimeError(
-                "Gemini API key is not configured. Please enter your API key in the sidebar or set GEMINI_API_KEY."
-            )
-
-        http_options = None
-        if timeout is not None:
-            http_options = types.HttpOptions(timeout=int(timeout * 1000))
-
-        client = genai.Client(
-            api_key=api_key.strip(),
-            http_options=http_options,
+def call_gemini_text(
+    system_prompt: str,
+    user_prompt: str,
+    api_key: Optional[str] = None,
+    model: Optional[str] = None,
+    timeout: float = 90.0,
+    temperature: float = 0.1,
+    json_mode: bool = True,
+) -> str:
+    """Call Google Gemini via google-genai SDK with model fallbacks and LangChain fallback."""
+    key = (api_key or settings.gemini_api_key or "").strip()
+    if not key or key in ("your_api_key_here", "your_gemini_api_key_here", "replace-with-your-gemini-api-key"):
+        raise RuntimeError(
+            "Gemini API key is not configured. Please provide GEMINI_API_KEY in .env, Streamlit Secrets, or the sidebar."
         )
 
-        messages = prompt_value.to_messages()
-        system_instruction = None
-        user_texts = []
+    http_options = types.HttpOptions(timeout=int(timeout * 1000)) if timeout else None
+    client = genai.Client(api_key=key, http_options=http_options)
 
-        for msg in messages:
-            if msg.type == "system":
-                system_instruction = msg.content
-            else:
-                user_texts.append(msg.content)
+    primary = model or settings.gemini_model
+    candidate_models: List[str] = []
+    for m in [primary, *MODEL_FALLBACKS]:
+        if m and m not in candidate_models:
+            candidate_models.append(m)
 
-        user_content = "\n\n".join(user_texts)
-
-        # Build prioritized list of models to try.
-        primary_model = settings.gemini_model
-        candidate_models = []
-        for m in [primary_model, "gemini-3.5-flash-lite", "gemini-3.8-flash", "gemini-3.5-flash", "gemini-2.0-flash", "gemini-1.5-flash"]:
-            if m and m not in candidate_models:
-                candidate_models.append(m)
-
-        last_error = None
-        for model_name in candidate_models:
-            try:
-                # Only include thinking_config for models that explicitly support reasoning
-                thinking_config = None
-                if thinking_level and "thinking" in model_name.lower():
-                    try:
-                        thinking_config = types.ThinkingConfig(
-                            thinking_level=thinking_level.upper()
-                        )
-                    except Exception:
-                        thinking_config = None
-
-                config = types.GenerateContentConfig(
-                    system_instruction=system_instruction,
-                    thinking_config=thinking_config,
-                )
-
-                response = client.models.generate_content(
-                    model=model_name,
-                    contents=user_content,
-                    config=config,
-                )
-                if response and response.text:
-                    return response.text
-                elif response and hasattr(response, "candidates") and response.candidates:
-                    first_candidate = response.candidates[0]
-                    if hasattr(first_candidate, "content") and first_candidate.content.parts:
-                        part_texts = [p.text for p in first_candidate.content.parts if hasattr(p, "text") and p.text]
-                        if part_texts:
-                            return "".join(part_texts)
-            except Exception as exc:
-                last_error = exc
-                err_str = str(exc).lower()
-                # Critical: If it's an authentication, permission, or quota error, re-raise immediately.
-                # Do NOT swallow auth errors or retry other models when the key itself is rejected.
-                if any(kw in err_str for kw in (
-                    "401", "unauthenticated", "api key not valid", "api_key_invalid",
-                    "access_token", "403", "permission_denied", "resource_exhausted", "429"
-                )):
-                    raise
-
-                # If it's specifically a model name / version availability error (404, not found, deprecated), try the next candidate
-                if any(kw in err_str for kw in ("not found", "404", "model_not_found", "deprecated", "unknown model")):
-                    continue
-                raise
-
-        # Final fallback: use langchain-google-genai wrapper which uses a different HTTP client
-        # and may succeed where google-genai SDK v3 fails on certain API versions / keys.
+    last_error: Optional[Exception] = None
+    for model_name in candidate_models:
         try:
-            from langchain_google_genai import ChatGoogleGenerativeAI
-            lc_llm = ChatGoogleGenerativeAI(
-                model="gemini-1.5-flash",
-                google_api_key=api_key,
-                temperature=0.4,
-                max_retries=0,
+            config_kwargs: Dict[str, Any] = {
+                "system_instruction": system_prompt,
+                "temperature": temperature,
+            }
+            if json_mode:
+                config_kwargs["response_mime_type"] = "application/json"
+
+            response = client.models.generate_content(
+                model=model_name,
+                contents=user_prompt,
+                config=types.GenerateContentConfig(**config_kwargs),
             )
-            lc_messages = prompt_value.to_messages()
-            lc_result = lc_llm.invoke(lc_messages)
-            if lc_result and lc_result.content:
-                return lc_result.content
-        except Exception as lc_exc:
-            # If langchain fallback also fails, raise original error
-            last_error = last_error or lc_exc
+            if response and response.text:
+                return response.text
+            if response and getattr(response, "candidates", None):
+                first = response.candidates[0]
+                if getattr(first, "content", None) and getattr(first.content, "parts", None):
+                    parts = [p.text for p in first.content.parts if getattr(p, "text", None)]
+                    if parts:
+                        return "".join(parts)
+        except Exception as exc:
+            last_error = exc
+            err_str = str(exc).lower()
+            if any(
+                kw in err_str
+                for kw in (
+                    "401",
+                    "unauthenticated",
+                    "api key not valid",
+                    "api_key_invalid",
+                    "access_token",
+                    "403",
+                    "permission_denied",
+                    "resource_exhausted",
+                    "429",
+                )
+            ):
+                raise
+            if any(
+                kw in err_str
+                for kw in ("not found", "404", "model_not_found", "deprecated", "unknown model")
+            ):
+                continue
+            # If json mime type caused a 400 on a specific model, retry without json_mode
+            if json_mode and ("400" in err_str or "invalid_argument" in err_str or "mime" in err_str):
+                try:
+                    response = client.models.generate_content(
+                        model=model_name,
+                        contents=user_prompt,
+                        config=types.GenerateContentConfig(
+                            system_instruction=system_prompt,
+                            temperature=temperature,
+                        ),
+                    )
+                    if response and response.text:
+                        return response.text
+                except Exception as inner_exc:
+                    last_error = inner_exc
+                    continue
+            raise
 
-        if last_error:
-            raise last_error
+    # Final fallback via langchain-google-genai
+    try:
+        from langchain_core.messages import HumanMessage, SystemMessage
+        from langchain_google_genai import ChatGoogleGenerativeAI
 
-        return ""
+        lc_llm = ChatGoogleGenerativeAI(
+            model="gemini-2.0-flash",
+            api_key=key,
+            temperature=temperature,
+            max_retries=0,
+        )
+        res = lc_llm.invoke([SystemMessage(content=system_prompt), HumanMessage(content=user_prompt)])
+        if res and res.content:
+            return str(res.content)
+    except Exception as lc_exc:
+        last_error = last_error or lc_exc
 
-    return prompt | RunnableLambda(_call_genai_generate)
+    if last_error:
+        raise last_error
+    return ""
 
 
-def build_paper_qa_chain(
-    timeout: Optional[float] = None,
-    thinking_level: Optional[str] = "low",
-):
-    """Build LCEL chain for Paper Q&A chat."""
-    return _build_genai_chain(
-        PAPER_QA_PROMPT, timeout=timeout, thinking_level=thinking_level
+def call_gemini_json(
+    system_prompt: str,
+    user_prompt: str,
+    api_key: Optional[str] = None,
+    model: Optional[str] = None,
+    timeout: float = 90.0,
+) -> Any:
+    """Invoke Gemini and parse the returned JSON payload."""
+    raw = call_gemini_text(
+        system_prompt=system_prompt,
+        user_prompt=user_prompt,
+        api_key=api_key,
+        model=model,
+        timeout=timeout,
+        temperature=0.1,
+        json_mode=True,
     )
-
-
-def build_paper_summary_chain(
-    timeout: Optional[float] = 120.0,
-    thinking_level: Optional[str] = "low",
-):
-    """Build LCEL chain for structured 6-section Paper Summary."""
-    return _build_genai_chain(
-        PAPER_SUMMARY_PROMPT, timeout=timeout, thinking_level=thinking_level
-    )
-
-
-def build_paper_concepts_chain(
-    timeout: Optional[float] = 120.0,
-    thinking_level: Optional[str] = "low",
-):
-    """Build LCEL chain for Key Concepts extraction."""
-    return _build_genai_chain(
-        PAPER_CONCEPTS_PROMPT, timeout=timeout, thinking_level=thinking_level
-    )
-
-
-def build_intent_detection_chain(
-    timeout: Optional[float] = 15.0,
-    thinking_level: Optional[str] = "low",
-):
-    """Build LCEL chain for fast intent classification."""
-    return _build_genai_chain(
-        INTENT_DETECTION_PROMPT, timeout=timeout, thinking_level=thinking_level
-    )
-
-
-def build_paper_flashcards_chain(
-    timeout: Optional[float] = 120.0,
-    thinking_level: Optional[str] = "low",
-):
-    """Build LCEL chain for page-cited paper flashcards."""
-    return _build_genai_chain(
-        PAPER_FLASHCARDS_PROMPT, timeout=timeout, thinking_level=thinking_level
-    )
-
-
-def build_viva_question_chain(
-    timeout: Optional[float] = 90.0,
-    thinking_level: Optional[str] = "low",
-):
-    """Build LCEL chain that creates an initial grounded viva question."""
-    return _build_genai_chain(
-        VIVA_QUESTION_PROMPT, timeout=timeout, thinking_level=thinking_level
-    )
-
-
-def build_viva_feedback_chain(
-    timeout: Optional[float] = 120.0,
-    thinking_level: Optional[str] = "low",
-):
-    """Build LCEL chain that assesses an answer and supplies a follow-up."""
-    return _build_genai_chain(
-        VIVA_FEEDBACK_PROMPT, timeout=timeout, thinking_level=thinking_level
-    )
-
-
-def build_paper_presentation_chain(
-    timeout: Optional[float] = 120.0,
-    thinking_level: Optional[str] = "low",
-):
-    """Build LCEL chain for PowerPoint slide outline generation."""
-    return _build_genai_chain(
-        PAPER_PRESENTATION_PROMPT, timeout=timeout, thinking_level=thinking_level
-    )
+    return parse_json_response(raw)

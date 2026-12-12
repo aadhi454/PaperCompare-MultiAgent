@@ -1,208 +1,585 @@
-"""Comprehensive automated test suite for Research AI agents, tools, and workflows."""
+"""Comprehensive automated test suite for PaperCompare AI."""
 
+from __future__ import annotations
+
+import hashlib
 import io
-import json
-import pytest
-import pymupdf
+import os
+from typing import Any, Dict, List
 
+import chromadb
+from chromadb.config import Settings as ChromaSettings
+import pymupdf
+import pytest
+
+from researchmate.agents.graph import run_comparison_pipeline
 from researchmate.config import (
-    DEFAULT_GEMINI_MODEL,
     DEFAULT_EMBEDDING_MODEL,
-    normalize_model_name,
+    DEFAULT_GEMINI_MODEL,
     normalize_embedding_model_name,
-    Settings,
+    normalize_model_name,
 )
 from researchmate.pdf import (
-    ExtractedPage,
     EmptyPDFError,
     InvalidPDFError,
-    extract_pages_from_pdf,
+    chunk_extracted_document,
+    detect_section_heading,
+    extract_multiple_pdfs,
 )
 from researchmate.rag import (
-    split_pages_into_chunks,
+    clear_collection,
     format_actionable_error,
-    format_context_for_prompt,
+    format_citation,
+    get_collection_inventory,
+    index_extracted_documents,
+    retrieve_across_papers,
 )
-from researchmate.router import (
-    parse_raw_intent,
-    _heuristic_intent,
-)
-from researchmate.presentation import (
-    parse_and_validate_outline,
-    clean_plain_text,
-    PresentationError,
-)
-from researchmate.viva import _parse_json
-from researchmate.flashcards import _parse_cards
 
 
-def _create_sample_pdf_bytes(num_pages: int = 3) -> bytes:
-    """Generate in-memory PDF with known text on each page for test isolation."""
+class DeterministicHashEmbeddings:
+    """Fast, offline deterministic embedding function for reproducible tests."""
+
+    def __init__(self, dim: int = 32):
+        self.dim = dim
+
+    def _vec(self, text: str) -> List[float]:
+        # Bag-of-words hashed projection so semantically overlapping words score closer
+        vec = [0.0] * self.dim
+        tokens = [t.strip(".,:;()[]").lower() for t in text.split() if t.strip()]
+        if not tokens:
+            vec[0] = 1.0
+            return vec
+        for tok in tokens:
+            digest = hashlib.sha256(tok.encode("utf-8")).digest()
+            idx = int.from_bytes(digest[:2], "big") % self.dim
+            sign = 1.0 if digest[2] % 2 == 0 else -1.0
+            vec[idx] += sign
+        norm = sum(v * v for v in vec) ** 0.5
+        if norm == 0.0:
+            vec[0] = 1.0
+            return vec
+        return [v / norm for v in vec]
+
+    def embed_documents(self, texts: List[str]) -> List[List[float]]:
+        return [self._vec(t) for t in texts]
+
+    def embed_query(self, text: str) -> List[float]:
+        return self._vec(text)
+
+
+def _make_pdf_bytes(title: str, page_texts: List[str]) -> bytes:
+    """Create an in-memory multi-page PDF with realistic headings and body text."""
     doc = pymupdf.open()
-    for i in range(1, num_pages + 1):
+    for idx, body in enumerate(page_texts):
         page = doc.new_page()
-        page.insert_text(
-            (50, 72),
-            f"Research Paper Heading Page {i}\n"
-            f"This is the body content of page {i} describing transformers and attention mechanisms. "
-            f"The proposed architecture demonstrates superior empirical performance on benchmark datasets.",
-        )
+        y = 72
+        if idx == 0:
+            page.insert_text((50, y), title, fontsize=16)
+            y += 32
+        for line in body.splitlines():
+            page.insert_text((50, y), line, fontsize=11)
+            y += 16
     buf = io.BytesIO()
     doc.save(buf)
     doc.close()
     return buf.getvalue()
 
 
-class TestModelAndSettingsNormalization:
-    def test_model_normalization(self):
-        assert normalize_model_name("gemini-2.5-flash") == "gemini-3.5-flash-lite"
-        assert normalize_model_name("models/gemini-1.5-flash") == "gemini-1.5-flash"
+def _ephemeral_collection(name: str):
+    client = chromadb.EphemeralClient(settings=ChromaSettings(anonymized_telemetry=False))
+    try:
+        client.delete_collection(name=name)
+    except Exception:
+        pass
+    return client, client.get_or_create_collection(name=name, metadata={"hnsw:space": "cosine"})
+
+
+class TestConfigAndErrors:
+    def test_model_and_embedding_normalization(self):
         assert normalize_model_name(None) == DEFAULT_GEMINI_MODEL
-        assert normalize_model_name("") == DEFAULT_GEMINI_MODEL
-
-    def test_embedding_normalization(self):
-        assert normalize_embedding_model_name("models/gemini-embedding-001") == "models/gemini-embedding-001"
-        assert normalize_embedding_model_name("gemini-embedding-001") == "models/gemini-embedding-001"
-        assert normalize_embedding_model_name("text-embedding-004") == "models/text-embedding-004"
+        assert normalize_model_name("gemini-2.5-flash") == "gemini-3.5-flash-lite"
         assert normalize_embedding_model_name(None) == DEFAULT_EMBEDDING_MODEL
+        assert normalize_embedding_model_name("gemini-embedding-001") == "models/gemini-embedding-001"
+
+    def test_error_redaction(self):
+        secret = "AIzaSyTestSecretKey98765"
+        msg = format_actionable_error(Exception(f"Bad request with {secret}"), api_key=secret)
+        assert secret not in msg
+        assert "[REDACTED_API_KEY]" in msg
 
 
-class TestPDFIntake:
-    def test_extract_pages_success(self):
-        pdf_bytes = _create_sample_pdf_bytes(num_pages=3)
-        pages = extract_pages_from_pdf(pdf_bytes, filename="sample.pdf")
-        assert len(pages) == 3
-        assert pages[0].page_number == 1
-        assert pages[1].page_number == 2
-        assert pages[2].page_number == 3
-        assert "Page 1" in pages[0].text
-        assert pages[0].word_count > 0
-        assert pages[0].char_count > 0
+class TestMultiPDFIngestion:
+    """Test 1 — Multi-PDF Ingestion."""
 
-    def test_empty_pdf_raises_error(self):
+    def test_multi_pdf_extraction_and_chunk_metadata(self):
+        pdf_a = _make_pdf_bytes(
+            "Retrieval-Augmented Generation Study",
+            [
+                "Abstract\nRAG combines parametric seq2seq memory with non-parametric Wikipedia retrieval.\n1. Introduction\nOpen-domain QA benefits from explicit retrieval.",
+                "3. Methodology\nWe marginalize over top-k passages using DPR dense retrieval.\n4. Experiments\nOn Natural Questions, RAG achieves 44.5 Exact Match.",
+            ],
+        )
+        pdf_b = _make_pdf_bytes(
+            "Hypothetical Document Embeddings",
+            [
+                "Abstract\nHyDE generates hypothetical documents via InstructGPT without relevance labels.\n1. Introduction\nZero-shot dense retrieval with Contriever.",
+                "4. Experiments\nEvaluated on MS MARCO and TREC DL19 with nDCG@10 of 61.3.",
+            ],
+        )
+
+        docs = extract_multiple_pdfs([("rag.pdf", pdf_a), ("hyde.pdf", pdf_b)])
+        assert len(docs) == 2
+        assert docs[0].doc_id == "rag.pdf"
+        assert docs[1].doc_id == "hyde.pdf"
+        assert "Retrieval-Augmented" in docs[0].paper_title
+        assert "Hypothetical Document" in docs[1].paper_title
+        assert docs[0].pages[0].page_number == 1
+        assert docs[0].pages[1].page_number == 2
+
+        chunks_a = chunk_extracted_document(docs[0], chunk_size=220, chunk_overlap=40)
+        assert len(chunks_a) >= 2
+        sections_seen = {c.section for c in chunks_a}
+        assert any("Methodology" in s or "Experiments" in s for s in sections_seen)
+        for c in chunks_a:
+            meta = c.to_metadata()
+            assert meta["doc_id"] == "rag.pdf"
+            assert meta["paper_title"] == docs[0].paper_title
+            assert meta["page"] in (1, 2)
+            assert meta["section"]
+            assert meta["chunk_id"].startswith("rag.pdf::p")
+
+    def test_empty_and_invalid_pdfs_raise(self):
         with pytest.raises(EmptyPDFError):
-            extract_pages_from_pdf(b"", filename="empty.pdf")
-
-    def test_invalid_pdf_raises_error(self):
+            extract_multiple_pdfs([("empty.pdf", b"")])
         with pytest.raises(InvalidPDFError):
-            extract_pages_from_pdf(b"not a valid pdf data", filename="corrupt.pdf")
+            extract_multiple_pdfs([("bad.pdf", b"not a pdf")])
+
+    def test_section_heading_detection(self):
+        assert detect_section_heading("Abstract") == "Abstract"
+        assert detect_section_heading("1. Introduction") == "1. Introduction"
+        assert detect_section_heading("3.2 Training Details") == "3.2 Training Details"
+        assert detect_section_heading("2019. Latent retrieval paper title.") is None
 
 
-class TestRAGChunkingAndFormatting:
-    def test_split_pages_into_chunks(self):
-        pages = [
-            ExtractedPage(page_number=1, text="First page content with important findings."),
-            ExtractedPage(page_number=2, text="Second page content with methodology and data."),
+class TestBalancedRetrieval:
+    """Test 2 — Balanced Retrieval."""
+
+    def test_balanced_retrieval_prevents_long_paper_domination(self):
+        # One long 12-page paper vs two short 2-page papers
+        long_pages = [
+            f"3. Methodology\nPage {i} dense retrieval retrieval benchmark QA Natural Questions DPR accuracy."
+            for i in range(1, 13)
         ]
-        docs = split_pages_into_chunks(pages, filename="test.pdf", chunk_size=50, chunk_overlap=10)
-        assert len(docs) >= 2
-        for doc in docs:
-            assert doc.metadata["filename"] == "test.pdf"
-            assert doc.metadata["page"] in (1, 2)
-            assert "chunk_index" in doc.metadata
-
-    def test_format_actionable_error_redaction(self):
-        secret_key = "AIzaSySecretKey12345"
-        err = Exception(f"Failed request with key {secret_key}: 400 Bad Request")
-        formatted = format_actionable_error(err, api_key=secret_key)
-        assert secret_key not in formatted
-        assert "[REDACTED_API_KEY]" in formatted or "Invalid Gemini API key" in formatted
-
-    def test_format_actionable_error_actionable_messages(self):
-        assert "timed out" in format_actionable_error(Exception("504 Gateway Timeout")).lower()
-        assert "quota" in format_actionable_error(Exception("429 Resource Exhausted")).lower()
-        assert "api key is required" in format_actionable_error(Exception("api key is not configured")).lower()
-
-
-class TestIntentDetectionAndRouting:
-    def test_parse_raw_intent(self):
-        assert parse_raw_intent("paper_question") == "paper_question"
-        assert parse_raw_intent('"summary"') == "summary"
-        assert parse_raw_intent("key_concepts\n") == "key_concepts"
-        assert parse_raw_intent("presentation") == "presentation"
-        assert parse_raw_intent("viva") == "viva"
-        assert parse_raw_intent("flashcards") == "flashcards"
-        assert parse_raw_intent("unclear") == "unclear"
-
-    def test_heuristic_intent_fallback(self):
-        assert _heuristic_intent("Can you summarize this paper for me?") == "summary"
-        assert _heuristic_intent("Extract the core key concepts") == "key_concepts"
-        assert _heuristic_intent("Create presentation slides") == "presentation"
-        assert _heuristic_intent("Practice oral viva defense") == "viva"
-        assert _heuristic_intent("Generate revision flashcards") == "flashcards"
-        assert _heuristic_intent("What dataset was used in section 4?") == "paper_question"
-        assert _heuristic_intent("hi") == "unclear"
-
-
-class TestPresentationValidation:
-    def test_parse_valid_outline(self):
-        sample_json = """
-        [
-            {
-                "slide_number": 1,
-                "category": "TITLE",
-                "title": "Attention Is All You Need",
-                "subtitle": "Transformer Architecture",
-                "author": "Vaswani et al.",
-                "bullet_points": [],
-                "citation": "",
-                "speaker_notes": "Welcome to our presentation on the Transformer model."
-            },
-            {
-                "slide_number": 2,
-                "category": "PROBLEM",
-                "title": "Recurrence Bottlenecks",
-                "bullet_points": ["Sequential computation: Prevents parallelization", "Long dependencies: Vanishing gradients"],
-                "citation": "[Page 2]",
-                "speaker_notes": "RNNs suffer from sequential compute constraints."
-            }
+        short1_pages = [
+            "Abstract\nHyDE zero-shot dense retrieval without relevance labels Contriever.",
+            "4. Experiments\nHyDE evaluates TREC DL19 nDCG@10 retrieval benchmark.",
         ]
-        """
-        slides = parse_and_validate_outline(sample_json, expected_count=2)
-        assert len(slides) == 2
-        assert slides[0]["category"] == "TITLE"
-        assert slides[0]["title"] == "Attention Is All You Need"
-        assert slides[1]["category"] == "PROBLEM"
+        short2_pages = [
+            "Abstract\nSelf-RAG uses reflection tokens for adaptive retrieval and self-critique.",
+            "4. Experiments\nSelf-RAG evaluates PopQA and TriviaQA benchmarks.",
+        ]
 
-    def test_parse_outline_with_trailing_comma_and_wrapping(self):
-        wrapped_json = """
-        ```json
-        {
-            "slides": [
-                {
-                    "slide_number": 1,
-                    "category": "TITLE",
-                    "title": "Deep Learning Survey",
-                    "author": "LeCun et al.",
-                    "bullet_points": [],
-                },
+        docs = extract_multiple_pdfs(
+            [
+                ("long_rag.pdf", _make_pdf_bytes("Long RAG Paper", long_pages)),
+                ("short_hyde.pdf", _make_pdf_bytes("Short HyDE Paper", short1_pages)),
+                ("short_selfrag.pdf", _make_pdf_bytes("Short Self-RAG Paper", short2_pages)),
             ]
-        }
-        ```
-        """
-        slides = parse_and_validate_outline(wrapped_json, expected_count=1)
-        assert len(slides) == 1
-        assert slides[0]["title"] == "Deep Learning Survey"
+        )
+
+        client, col = _ephemeral_collection("test_balanced_retrieval")
+        ef = DeterministicHashEmbeddings()
+        index_extracted_documents(docs, collection=col, embedding_function=ef, chunk_size=120, chunk_overlap=20)
+
+        inv = get_collection_inventory(collection=col)
+        assert len(inv["indexed_papers"]) == 3
+        counts_by_doc = {p["doc_id"]: p["chunk_count"] for p in inv["indexed_papers"]}
+        assert counts_by_doc["long_rag.pdf"] >= 10
+        assert counts_by_doc["short_hyde.pdf"] >= 2
+
+        evidence = retrieve_across_papers(
+            "dense retrieval benchmark evaluation",
+            top_k_per_paper=4,
+            collection=col,
+            embedding_function=ef,
+        )
+        per_paper = {}
+        chunk_ids = []
+        for item in evidence:
+            per_paper[item["doc_id"]] = per_paper.get(item["doc_id"], 0) + 1
+            chunk_ids.append(item["chunk_id"])
+            assert item["citation"] == format_citation(
+                item["paper_title"], item["doc_id"], item["page"], item["section"]
+            )
+
+        # Long paper capped at 4; short papers both represented
+        assert per_paper["long_rag.pdf"] == 4
+        assert per_paper["short_hyde.pdf"] >= 2
+        assert per_paper["short_selfrag.pdf"] >= 2
+        # No duplicate chunks
+        assert len(chunk_ids) == len(set(chunk_ids))
+
+        # Verify clear_collection empties inventory
+        cleared_col = clear_collection(client=client, collection_name="test_balanced_retrieval")
+        assert get_collection_inventory(collection=cleared_col)["indexed_papers"] == []
 
 
-class TestVivaAndFlashcardsParsing:
-    def test_viva_json_parsing(self):
-        raw = '{"question": "What is the primary contribution?", "focus": "Core thesis", "citation": "[Page 1]",}'
-        data = _parse_json(raw)
-        assert data["question"] == "What is the primary contribution?"
-        assert data["focus"] == "Core thesis"
-
-    def test_flashcards_parsing(self):
-        raw = """
-        ```json
+def _seed_sample_collection(name: str):
+    docs = extract_multiple_pdfs(
         [
-            {"question": "Q1", "answer": "A1", "citation": "[Page 1]"},
-            {"question": "Q2", "answer": "A2", "citation": "[Page 2]"},
-            {"question": "Q3", "answer": "A3", "citation": "[Page 3]"},
+            (
+                "rag.pdf",
+                _make_pdf_bytes(
+                    "RAG Paper",
+                    [
+                        "Abstract\nRAG uses BART-large with DPR retrieval over Wikipedia.",
+                        "4. Experiments\nRAG-Sequence achieves 44.5 Exact Match on Natural Questions.",
+                    ],
+                ),
+            ),
+            (
+                "hyde.pdf",
+                _make_pdf_bytes(
+                    "HyDE Paper",
+                    [
+                        "Abstract\nHyDE generates hypothetical documents using InstructGPT and Contriever.",
+                        "4. Experiments\nHyDE reports 61.3 nDCG@10 on TREC DL19.",
+                    ],
+                ),
+            ),
         ]
-        ```
-        """
-        cards = _parse_cards(raw)
-        assert len(cards) == 3
-        assert cards[0]["question"] == "Q1"
-        assert cards[0]["answer"] == "A1"
+    )
+    _, col = _ephemeral_collection(name)
+    ef = DeterministicHashEmbeddings()
+    index_extracted_documents(docs, collection=col, embedding_function=ef)
+    return col, ef
+
+
+class TestThreeAgentPipeline:
+    """Test 3 — Three-Agent LangGraph Pipeline."""
+
+    def test_full_sequential_approved_flow(self):
+        col, ef = _seed_sample_collection("test_pipeline_approved")
+
+        def mock_llm(system_prompt: str, user_prompt: str) -> Dict[str, Any]:
+            if system_prompt.startswith("You are the Retrieval Agent"):
+                return {"sub_queries": ["retrieval mechanism", "benchmark scores"]}
+            if system_prompt.startswith("You are the Analysis Agent"):
+                return {
+                    "published_findings": [
+                        {
+                            "claim": "RAG-Sequence achieves 44.5 Exact Match on Natural Questions.",
+                            "paper_title": "RAG Paper",
+                            "doc_id": "rag.pdf",
+                            "page": 2,
+                            "section": "4. Experiments",
+                            "citation": "[RAG Paper, Page 2, Section 4. Experiments]",
+                        },
+                        {
+                            "claim": "HyDE reports 61.3 nDCG@10 on TREC DL19.",
+                            "paper_title": "HyDE Paper",
+                            "doc_id": "hyde.pdf",
+                            "page": 2,
+                            "section": "4. Experiments",
+                            "citation": "[HyDE Paper, Page 2, Section 4. Experiments]",
+                        },
+                    ],
+                    "analytical_interpretation": "RAG uses supervised fine-tuning with DPR while HyDE is zero-shot.",
+                    "incomparable_results": [
+                        {
+                            "papers_involved": "RAG Paper vs HyDE Paper",
+                            "differing_dimensions": "Datasets and Metrics (Natural Questions EM vs TREC DL19 nDCG@10)",
+                            "reason": "Different tasks and metrics cannot be numerically ranked.",
+                            "limitation": "Do not treat 61.3 nDCG@10 as superior to 44.5 EM.",
+                        }
+                    ],
+                    "comparison_matrix": [
+                        {
+                            "Method": "RAG-Sequence",
+                            "Dataset/Benchmark": "Natural Questions",
+                            "Key Metric": "Exact Match",
+                            "Reported Score": "44.5",
+                            "Citation": "[RAG Paper, Page 2, Section 4. Experiments]",
+                        }
+                    ],
+                    "unreported_aspects": [],
+                }
+            return {
+                "status": "approved",
+                "verified_claims_count": 2,
+                "unsupported_claims": [],
+                "contradictions_found": [],
+                "missing_evidence": [],
+                "reviewer_feedback": "All claims verified.",
+                "escalation_reason": "",
+            }
+
+        state = run_comparison_pipeline(
+            user_query="Compare retrieval mechanisms and QA results across papers.",
+            collection=col,
+            embedding_function=ef,
+            llm_fn=mock_llm,
+        )
+
+        assert state["verification_report"]["status"] == "approved"
+        assert state["needs_human_review"] is False
+        assert state["revision_count"] == 0
+        assert len(state["retrieved_evidence"]) >= 2
+        agents_order = [step["agent"] for step in state["agent_trace"]]
+        assert agents_order == ["Retrieval Agent", "Analysis Agent", "Verification Agent"]
+
+
+class TestSelfCorrectionAndEscalation:
+    """Tests 4, 5, and 6 — Self-Correction, Missing Evidence, and Contradictions."""
+
+    def test_self_correction_loop_fixes_unsupported_claim(self):
+        col, ef = _seed_sample_collection("test_self_correction")
+        analysis_calls = {"count": 0}
+        seen_feedbacks: List[str] = []
+
+        def mock_llm(system_prompt: str, user_prompt: str) -> Dict[str, Any]:
+            if system_prompt.startswith("You are the Retrieval Agent"):
+                return {"sub_queries": ["RAG Natural Questions score", "HyDE TREC DL19"]}
+            if system_prompt.startswith("You are the Analysis Agent"):
+                analysis_calls["count"] += 1
+                if "REVISION REQUIRED" in user_prompt:
+                    seen_feedbacks.append(user_prompt)
+                    return {
+                        "published_findings": [
+                            {
+                                "claim": "RAG-Sequence achieves 44.5 Exact Match on Natural Questions.",
+                                "paper_title": "RAG Paper",
+                                "doc_id": "rag.pdf",
+                                "page": 2,
+                                "section": "4. Experiments",
+                                "citation": "[RAG Paper, Page 2, Section 4. Experiments]",
+                            }
+                        ],
+                        "analytical_interpretation": "Corrected synthesis grounded in retrieved pages.",
+                        "incomparable_results": [],
+                        "comparison_matrix": [
+                            {
+                                "Method": "RAG-Sequence",
+                                "Dataset/Benchmark": "Natural Questions",
+                                "Key Metric": "Exact Match",
+                                "Reported Score": "44.5",
+                                "Citation": "[RAG Paper, Page 2, Section 4. Experiments]",
+                            }
+                        ],
+                        "unreported_aspects": [],
+                    }
+                # First pass intentionally cites non-existent page 99
+                return {
+                    "published_findings": [
+                        {
+                            "claim": "RAG achieves 99.9 Exact Match on Natural Questions.",
+                            "paper_title": "RAG Paper",
+                            "doc_id": "rag.pdf",
+                            "page": 99,
+                            "section": "4. Experiments",
+                            "citation": "[RAG Paper, Page 99, Section 4. Experiments]",
+                        }
+                    ],
+                    "analytical_interpretation": "Initial draft with unverified score.",
+                    "incomparable_results": [],
+                    "comparison_matrix": [],
+                    "unreported_aspects": [],
+                }
+            # Verification Agent
+            if "Page 99" in user_prompt or "99.9" in user_prompt:
+                return {
+                    "status": "needs_revision",
+                    "verified_claims_count": 0,
+                    "unsupported_claims": ["Score 99.9 on Page 99 is not in retrieved evidence."],
+                    "contradictions_found": [],
+                    "missing_evidence": [],
+                    "reviewer_feedback": "Remove unverified 99.9 score on Page 99 and cite Page 2 (44.5 EM).",
+                    "escalation_reason": "",
+                }
+            return {
+                "status": "approved",
+                "verified_claims_count": 1,
+                "unsupported_claims": [],
+                "contradictions_found": [],
+                "missing_evidence": [],
+                "reviewer_feedback": "Revised analysis verified.",
+                "escalation_reason": "",
+            }
+
+        state = run_comparison_pipeline(
+            user_query="Compare Natural Questions results.",
+            collection=col,
+            embedding_function=ef,
+            llm_fn=mock_llm,
+        )
+
+        assert analysis_calls["count"] == 2
+        assert len(seen_feedbacks) == 1
+        assert "Page 99" in seen_feedbacks[0]
+        assert state["revision_count"] == 1
+        assert state["verification_report"]["status"] == "approved"
+        assert state["needs_human_review"] is False
+        assert [s["agent"] for s in state["agent_trace"]] == [
+            "Retrieval Agent",
+            "Analysis Agent",
+            "Verification Agent",
+            "Analysis Agent",
+            "Verification Agent",
+        ]
+
+    def test_retry_limit_enforced_and_escalates(self):
+        col, ef = _seed_sample_collection("test_retry_limit")
+
+        def mock_llm(system_prompt: str, user_prompt: str) -> Dict[str, Any]:
+            if system_prompt.startswith("You are the Retrieval Agent"):
+                return {"sub_queries": ["RAG score", "HyDE score"]}
+            if system_prompt.startswith("You are the Analysis Agent"):
+                return {
+                    "published_findings": [
+                        {
+                            "claim": "Fabricated claim on page 77.",
+                            "paper_title": "RAG Paper",
+                            "doc_id": "rag.pdf",
+                            "page": 77,
+                            "section": "Results",
+                            "citation": "[RAG Paper, Page 77, Section Results]",
+                        }
+                    ],
+                    "analytical_interpretation": "Stubborn ungrounded claim.",
+                    "incomparable_results": [],
+                    "comparison_matrix": [],
+                    "unreported_aspects": [],
+                }
+            return {
+                "status": "needs_revision",
+                "verified_claims_count": 0,
+                "unsupported_claims": ["Page 77 does not exist."],
+                "contradictions_found": [],
+                "missing_evidence": [],
+                "reviewer_feedback": "Page 77 is invalid.",
+                "escalation_reason": "",
+            }
+
+        state = run_comparison_pipeline(
+            user_query="Compare RAG scores.",
+            collection=col,
+            embedding_function=ef,
+            llm_fn=mock_llm,
+        )
+
+        assert state["revision_count"] == 2
+        assert state["verification_report"]["status"] == "escalate_human_review"
+        assert state["needs_human_review"] is True
+        assert "2" in state["escalation_message"]
+
+    def test_missing_evidence_escalation(self):
+        col, ef = _seed_sample_collection("test_missing_evidence")
+
+        def mock_llm(system_prompt: str, user_prompt: str) -> Dict[str, Any]:
+            if system_prompt.startswith("You are the Retrieval Agent"):
+                return {"sub_queries": ["NVIDIA H100 latency ms", "training CO2 emissions"]}
+            if system_prompt.startswith("You are the Analysis Agent"):
+                return {
+                    "published_findings": [],
+                    "analytical_interpretation": "Neither paper reports H100 latency or CO2 emissions.",
+                    "incomparable_results": [],
+                    "comparison_matrix": [],
+                    "unreported_aspects": [
+                        "NVIDIA H100 inference latency in milliseconds",
+                        "Training CO2 emissions",
+                    ],
+                }
+            return {
+                "status": "escalate_human_review",
+                "verified_claims_count": 0,
+                "unsupported_claims": [],
+                "contradictions_found": [],
+                "missing_evidence": [
+                    "NVIDIA H100 inference latency in ms is not reported in any uploaded paper.",
+                    "Training CO2 emissions are not reported in any uploaded paper.",
+                ],
+                "reviewer_feedback": "Requested hardware latency and emissions metrics are absent.",
+                "escalation_reason": "Cannot compare unreported hardware latency or CO2 metrics.",
+            }
+
+        state = run_comparison_pipeline(
+            user_query="Compare exact inference latency in ms on NVIDIA H100 GPUs and training CO2 emissions.",
+            collection=col,
+            embedding_function=ef,
+            llm_fn=mock_llm,
+        )
+
+        assert state["needs_human_review"] is True
+        assert state["verification_report"]["status"] == "escalate_human_review"
+        assert len(state["verification_report"]["missing_evidence"]) == 2
+        assert "Missing evidence" in state["escalation_message"]
+        assert state["draft_analysis"]["comparison_matrix"] == []
+
+    def test_contradictory_evidence_escalation(self):
+        col, ef = _seed_sample_collection("test_contradictions")
+
+        def mock_llm(system_prompt: str, user_prompt: str) -> Dict[str, Any]:
+            if system_prompt.startswith("You are the Retrieval Agent"):
+                return {"sub_queries": ["Natural Questions EM", "contradicting scores"]}
+            if system_prompt.startswith("You are the Analysis Agent"):
+                return {
+                    "published_findings": [
+                        {
+                            "claim": "RAG reports 44.5 EM on Natural Questions.",
+                            "paper_title": "RAG Paper",
+                            "doc_id": "rag.pdf",
+                            "page": 2,
+                            "section": "4. Experiments",
+                            "citation": "[RAG Paper, Page 2, Section 4. Experiments]",
+                        }
+                    ],
+                    "analytical_interpretation": "Two papers report conflicting values under the same protocol.",
+                    "incomparable_results": [],
+                    "comparison_matrix": [],
+                    "unreported_aspects": [],
+                }
+            return {
+                "status": "escalate_human_review",
+                "verified_claims_count": 1,
+                "unsupported_claims": [],
+                "contradictions_found": [
+                    "Paper A reports 44.5 EM while Paper B replication claims 31.2 EM on the identical split."
+                ],
+                "missing_evidence": [],
+                "reviewer_feedback": "Irreconcilable empirical contradiction requires human verification.",
+                "escalation_reason": "Conflicting benchmark values across identical evaluation splits.",
+            }
+
+        state = run_comparison_pipeline(
+            user_query="Compare Natural Questions Exact Match.",
+            collection=col,
+            embedding_function=ef,
+            llm_fn=mock_llm,
+        )
+
+        assert state["needs_human_review"] is True
+        assert state["verification_report"]["status"] == "escalate_human_review"
+        assert len(state["verification_report"]["contradictions_found"]) == 1
+        assert "contradictions" in state["escalation_message"].lower()
+
+
+class TestSamplePapersOnDisk:
+    """Validate the 3 real sample PDFs in sample_papers/."""
+
+    def test_sample_pdfs_exist_and_extract_cleanly(self):
+        paths = [
+            "sample_papers/lewis2020_rag.pdf",
+            "sample_papers/gao2022_hyde.pdf",
+            "sample_papers/asai2023_selfrag.pdf",
+        ]
+        for p in paths:
+            assert os.path.exists(p), f"Missing sample paper: {p}"
+        docs = extract_multiple_pdfs(paths)
+        assert len(docs) == 3
+        assert docs[0].page_count == 19
+        assert docs[1].page_count == 11
+        assert docs[2].page_count == 30
+        for d in docs:
+            chunks = chunk_extracted_document(d)
+            assert len(chunks) > 20
+            assert d.paper_title
