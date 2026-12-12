@@ -6,6 +6,7 @@
 - **Roll Number:** `1CR24AD106`
 - **GitHub:** [`aadhi454`](https://github.com/aadhi454)
 - **Repository:** `https://github.com/aadhi454/PaperCompare-MultiAgent.git`
+- **Live App (Streamlit Cloud):** https://papercompare-multiagent.streamlit.app/
 
 ---
 
@@ -171,6 +172,8 @@ CHROMA_DIR=./chroma_db
 ---
 
 ## 8. Streamlit Cloud Deployment
+
+**Live Deployment:** https://papercompare-multiagent.streamlit.app/
 
 1. Push the repository to GitHub (`https://github.com/aadhi454/PaperCompare-MultiAgent`).
 2. Sign in to [Streamlit Community Cloud](https://share.streamlit.io/) and click **New app**.
