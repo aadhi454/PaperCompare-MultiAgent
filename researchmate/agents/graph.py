@@ -32,7 +32,8 @@ def build_comparison_graph(
     retrieval_llm_fn: Optional[Callable[[str, str], Any]] = None,
     analysis_llm_fn: Optional[Callable[[str, str], Any]] = None,
     verification_llm_fn: Optional[Callable[[str, str], Any]] = None,
-    top_k_per_paper: int = 4,
+    top_k_per_paper: int = 3,
+    max_total_chunks: int = 12,
 ):
     """Compile the three-agent PaperCompare AI LangGraph StateGraph."""
     workflow = StateGraph(ComparisonState)
@@ -42,6 +43,7 @@ def build_comparison_graph(
         embedding_function=embedding_function,
         llm_fn=retrieval_llm_fn or llm_fn,
         top_k_per_paper=top_k_per_paper,
+        max_total_chunks=max_total_chunks,
     )
     analysis_node = make_analysis_node(
         llm_fn=analysis_llm_fn or llm_fn,
@@ -79,7 +81,8 @@ def run_comparison_pipeline(
     retrieval_llm_fn: Optional[Callable[[str, str], Any]] = None,
     analysis_llm_fn: Optional[Callable[[str, str], Any]] = None,
     verification_llm_fn: Optional[Callable[[str, str], Any]] = None,
-    top_k_per_paper: int = 4,
+    top_k_per_paper: int = 3,
+    max_total_chunks: int = 12,
     recursion_limit: int = 15,
 ) -> ComparisonState:
     """Execute the full multi-agent comparison pipeline and return final ComparisonState."""
@@ -91,6 +94,7 @@ def run_comparison_pipeline(
         analysis_llm_fn=analysis_llm_fn,
         verification_llm_fn=verification_llm_fn,
         top_k_per_paper=top_k_per_paper,
+        max_total_chunks=max_total_chunks,
     )
     initial_state = create_initial_state(
         user_query=user_query,

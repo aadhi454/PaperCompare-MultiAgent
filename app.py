@@ -20,6 +20,7 @@ from researchmate.rag import (
     format_actionable_error,
     get_collection_inventory,
     index_papers,
+    verify_api_key,
 )
 from researchmate.styles import (
     CUSTOM_CSS,
@@ -76,6 +77,8 @@ def _init_session_state() -> None:
         "human_reviews": {},
         "last_index_message": None,
         "last_error_message": None,
+        "last_query_error": None,
+        "api_verify_result": None,
     }
     for k, v in defaults.items():
         if k not in st.session_state:
@@ -93,6 +96,7 @@ def _has_valid_api_key() -> bool:
 
 def _run_indexing(files_payload: List[Any], source_label: str) -> None:
     st.session_state["last_error_message"] = None
+    st.session_state["last_query_error"] = None
     st.session_state["last_index_message"] = None
 
     with st.status(f"Indexing {source_label}...", expanded=True) as status_box:
@@ -100,60 +104,68 @@ def _run_indexing(files_payload: List[Any], source_label: str) -> None:
             status_box.write(f"[{elapsed:.1f}s] {message}")
 
         try:
-            summary = index_papers(files_payload, on_progress=on_progress)
+            summary = index_papers(files_payload, progress_callback=on_progress)
             indexed = len([p for p in summary["papers"] if p["status"] == "indexed"])
-            cached = len([p for p in summary["papers"] if p["status"] == "cached"])
+            already = len([p for p in summary["papers"] if p["status"] == "Already indexed"])
             total_chunks = summary["total_chunks_added"]
             status_box.update(
-                label=f"Indexed {len(summary['papers'])} papers ({total_chunks} new chunks)",
+                label=f"Processed {len(summary['papers'])} papers ({total_chunks} new chunks, {already} already indexed)",
                 state="complete",
                 expanded=False,
             )
             st.session_state["last_index_message"] = (
-                f"Processed {len(summary['papers'])} papers "
-                f"({indexed} newly indexed, {cached} already cached, {total_chunks} new chunks embedded)."
+                f"Processed {len(summary['papers'])} paper(s): "
+                f"{indexed} newly indexed ({total_chunks} chunks embedded), {already} Already indexed."
             )
         except (PDFProcessingError, MissingAPIKeyError, EmbeddingError, RAGError) as exc:
+            err_msg = format_actionable_error(exc)
             status_box.update(label="Indexing failed", state="error", expanded=True)
-            st.session_state["last_error_message"] = format_actionable_error(exc)
+            status_box.error(err_msg)
+            st.session_state["last_error_message"] = err_msg
         except Exception as exc:
+            err_msg = format_actionable_error(exc)
             status_box.update(label="Indexing failed", state="error", expanded=True)
-            st.session_state["last_error_message"] = format_actionable_error(exc)
+            status_box.error(err_msg)
+            st.session_state["last_error_message"] = err_msg
 
 
 def _execute_comparison(query_text: str) -> None:
+    st.session_state["last_error_message"] = None
+    st.session_state["last_query_error"] = None
+    st.session_state["last_index_message"] = None
+
     clean_query = (query_text or "").strip()
     if not clean_query:
-        st.warning("Please enter a research comparison query first.")
+        st.session_state["last_query_error"] = "Please enter a research comparison query first."
         return
 
     if not _has_valid_api_key():
-        st.error(
+        st.session_state["last_query_error"] = (
             "Gemini API key is required. Configure GEMINI_API_KEY in .env / Streamlit Secrets, "
-            "or enter a session key in the sidebar."
+            "or enter a key under 'Session API Key' in the sidebar."
         )
         return
 
     inventory = get_collection_inventory().get("indexed_papers", [])
     if not inventory:
-        st.warning(
+        st.session_state["last_query_error"] = (
             "No papers are indexed in ChromaDB yet. Upload PDFs or click "
             "'Load 3 Sample RAG Papers' in the Document Hub above."
         )
         return
 
     st.session_state["last_query"] = clean_query
-    st.session_state["last_error_message"] = None
 
     with st.status("Running 3-Agent LangGraph Comparison Pipeline...", expanded=True) as run_status:
-        run_status.write("1. Retrieval Agent decomposing query and querying ChromaDB per paper...")
+        run_status.write("1. Retrieval Agent decomposing query and querying ChromaDB per paper (top_k=3, max 12 chunks)...")
         run_status.write("2. Analysis Agent synthesizing evidence-grounded comparison...")
         run_status.write("3. Verification Agent auditing claims, citations, and evidence completeness...")
         try:
             result = run_comparison_pipeline(
                 user_query=clean_query,
                 indexed_papers=inventory,
-                top_k_per_paper=4,
+                top_k_per_paper=3,
+                max_total_chunks=12,
             )
             st.session_state["comparison_result"] = result
             v_status = (result.get("verification_report") or {}).get("status", "unknown")
@@ -164,8 +176,10 @@ def _execute_comparison(query_text: str) -> None:
                 expanded=False,
             )
         except Exception as exc:
+            err_msg = format_actionable_error(exc)
             run_status.update(label="Multi-agent pipeline failed", state="error", expanded=True)
-            st.session_state["last_error_message"] = format_actionable_error(exc)
+            run_status.error(err_msg)
+            st.session_state["last_query_error"] = err_msg
 
 
 def _render_sidebar() -> None:
@@ -220,12 +234,43 @@ def _render_sidebar() -> None:
                 type="password",
                 value=st.session_state.get("user_gemini_api_key", ""),
                 placeholder="Enter key for this session...",
-                help="Stored only in browser session memory; never written to disk.",
+                help="Overrides .env / Secrets immediately for this browser session; never written to disk.",
                 key="sidebar_api_key_input",
             )
-            if entered_key and entered_key.strip() != st.session_state.get("user_gemini_api_key"):
-                st.session_state["user_gemini_api_key"] = entered_key.strip()
-                st.rerun()
+            clean_entered = (entered_key or "").strip()
+            if clean_entered:
+                st.session_state["user_gemini_api_key"] = clean_entered
+            elif "user_gemini_api_key" in st.session_state and entered_key == "":
+                st.session_state["user_gemini_api_key"] = ""
+
+            if st.button("Verify Key", type="secondary", use_container_width=True, key="sidebar_verify_key_btn"):
+                with st.spinner("Testing Gemini LLM & Embedding endpoints..."):
+                    st.session_state["api_verify_result"] = verify_api_key(
+                        api_key=settings.gemini_api_key,
+                        llm_model=settings.gemini_model,
+                        embedding_model=settings.gemini_embedding_model,
+                    )
+
+            verify_res = st.session_state.get("api_verify_result")
+            if verify_res:
+                llm_badge_cls = "vc-badge-green" if verify_res["llm_ok"] else "vc-badge-rose"
+                emb_badge_cls = "vc-badge-green" if verify_res["embedding_ok"] else "vc-badge-rose"
+                st.html(
+                    f"""
+                    <div style="display:flex; flex-direction:column; gap:0.35rem; margin-top:0.35rem;">
+                      <span class="vc-badge {llm_badge_cls}">
+                        {'✅' if verify_res['llm_ok'] else '❌'} LLM: {html.escape(verify_res['llm_model'])}
+                      </span>
+                      <span class="vc-badge {emb_badge_cls}">
+                        {'✅' if verify_res['embedding_ok'] else '❌'} Embeddings: {html.escape(verify_res['embedding_model'])}
+                      </span>
+                    </div>
+                    """
+                )
+                if not verify_res["llm_ok"]:
+                    st.caption(verify_res["llm_detail"])
+                if not verify_res["embedding_ok"]:
+                    st.caption(verify_res["embedding_detail"])
 
         st.divider()
         st.markdown("### 👨‍💻 Developer Details")
@@ -332,6 +377,9 @@ def _render_query_and_demo_card() -> None:
             if run_clicked:
                 st.session_state["query_input"] = query_val
                 _execute_comparison(query_val)
+
+        if st.session_state.get("last_query_error"):
+            st.error(st.session_state["last_query_error"])
 
 
 def _render_human_review_card(result: Dict[str, Any]) -> None:

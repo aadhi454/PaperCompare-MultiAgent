@@ -12,8 +12,8 @@ from researchmate.agents.state import (
     IncomparableResultModel,
     PublishedFindingModel,
 )
-from researchmate.prompts import ANALYSIS_SYSTEM_PROMPT, call_gemini_json
-from researchmate.rag import format_evidence_for_prompt, format_short_citation
+from researchmate.prompts import ANALYSIS_SYSTEM_PROMPT, call_gemini_json, parse_json_response
+from researchmate.rag import RAGError, format_evidence_for_prompt, format_short_citation
 
 
 def _normalize_draft_analysis(raw_data: Any, retrieved_evidence: List[Dict[str, Any]]) -> Dict[str, Any]:
@@ -177,7 +177,23 @@ def make_analysis_node(
         )
 
         caller = llm_fn or call_gemini_json
-        raw_response = caller(ANALYSIS_SYSTEM_PROMPT, user_prompt)
+        try:
+            raw_response = caller(ANALYSIS_SYSTEM_PROMPT, user_prompt)
+            if isinstance(raw_response, str):
+                raw_response = parse_json_response(raw_response)
+        except RAGError:
+            raise
+        except Exception as parse_exc:
+            raw_response = {
+                "published_findings": [],
+                "analytical_interpretation": (
+                    "Analysis Agent received non-JSON model output and recovered safely. "
+                    f"Parser detail: {parse_exc}"
+                ),
+                "incomparable_results": [],
+                "comparison_matrix": [],
+                "unreported_aspects": [user_query] if user_query else [],
+            }
         draft_analysis = _normalize_draft_analysis(raw_response, retrieved_evidence)
 
         mode_label = (

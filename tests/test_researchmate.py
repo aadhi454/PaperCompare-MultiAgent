@@ -583,3 +583,135 @@ class TestSamplePapersOnDisk:
             chunks = chunk_extracted_document(d)
             assert len(chunks) > 20
             assert d.paper_title
+
+
+class TestPerformanceAndReliabilityOverhaul:
+    """Verify batch embeddings, duplicate skipping, error diagnostics, and pipeline hardening."""
+
+    def test_batch_embeddings_50_per_call_and_progress_callback(self):
+        from types import SimpleNamespace
+        from researchmate.rag import GeminiRetrievalEmbeddings
+
+        emb = GeminiRetrievalEmbeddings(
+            model="models/gemini-embedding-001",
+            google_api_key="AIzaSyDummyTestKey123456",
+            batch_size=50,
+        )
+        calls: List[int] = []
+
+        def fake_embed_content(model, contents, config=None):
+            calls.append(len(contents))
+            return SimpleNamespace(
+                embeddings=[SimpleNamespace(values=[0.1, 0.2, 0.3]) for _ in contents]
+            )
+
+        emb._client.models.embed_content = fake_embed_content
+        progress_events: List[tuple] = []
+
+        vectors = emb.embed_documents(
+            [f"chunk {i}" for i in range(120)],
+            progress_callback=lambda b, tb, done, tot: progress_events.append((b, tb, done, tot)),
+        )
+        assert len(vectors) == 120
+        assert calls == [50, 50, 20]
+        assert progress_events == [(1, 3, 50, 120), (2, 3, 100, 120), (3, 3, 120, 120)]
+
+    def test_duplicate_skipping_returns_already_indexed(self):
+        docs = extract_multiple_pdfs(
+            [("dup.pdf", _make_pdf_bytes("Duplicate Skip Paper", ["Abstract\nContent page 1.", "2. Methods\nContent page 2."]))]
+        )
+        _, col = _ephemeral_collection("test_duplicate_skip")
+        ef = DeterministicHashEmbeddings()
+
+        first = index_extracted_documents(docs, collection=col, embedding_function=ef)
+        assert first["papers"][0]["status"] == "indexed"
+        assert first["total_chunks_added"] > 0
+
+        # Replace embed_documents with a sentinel that would fail if called again
+        class FailIfCalledEF(DeterministicHashEmbeddings):
+            def embed_documents(self, texts: List[str]) -> List[List[float]]:
+                raise AssertionError("embed_documents should not be called for already indexed files")
+
+        second = index_extracted_documents(docs, collection=col, embedding_function=FailIfCalledEF())
+        assert second["papers"][0]["status"] == "Already indexed"
+        assert second["skipped_papers"] == 1
+        assert second["total_chunks_added"] == 0
+
+    def test_fail_fast_error_diagnostics_surface_http_model_and_raw_error(self):
+        from researchmate.rag import EmbeddingError, GenerationError, GeminiRetrievalEmbeddings
+
+        emb = GeminiRetrievalEmbeddings(
+            model="models/gemini-embedding-001",
+            google_api_key="AIzaSySecretKeyToMask999",
+        )
+
+        def fail_429(model, contents, config=None):
+            raise RuntimeError("429 RESOURCE_EXHAUSTED for AIzaSySecretKeyToMask999: free tier limit reached")
+
+        emb._client.models.embed_content = fail_429
+        with pytest.raises(EmbeddingError) as exc_info:
+            emb.embed_documents(["hello world"])
+        msg = str(exc_info.value)
+        assert "HTTP 429" in msg
+        assert "models/gemini-embedding-001" in msg
+        assert "free tier limit reached" in msg
+        assert "AIzaSySecretKeyToMask999" not in msg
+        assert "[REDACTED_API_KEY]" in msg
+
+        # Also verify GenerationError propagates cleanly through LangGraph instead of being swallowed
+        col, ef = _seed_sample_collection("test_generation_error_prop")
+
+        def failing_llm(system_prompt: str, user_prompt: str):
+            if system_prompt.startswith("You are the Retrieval Agent"):
+                return {"sub_queries": ["RAG benchmark", "HyDE benchmark"]}
+            raise GenerationError("HTTP 403 on model 'gemini-3.5-flash-lite' — Fix: Auth rejected | Raw error: permission denied")
+
+        with pytest.raises(GenerationError) as gen_exc:
+            run_comparison_pipeline(
+                user_query="Compare benchmarks.",
+                collection=col,
+                embedding_function=ef,
+                llm_fn=failing_llm,
+            )
+        assert "HTTP 403" in str(gen_exc.value)
+        assert "gemini-3.5-flash-lite" in str(gen_exc.value)
+
+    def test_defensive_json_recovery_and_12_chunk_cap(self):
+        # 5 papers with 3+ chunks each -> cap at 12 chunks total
+        docs = extract_multiple_pdfs(
+            [
+                (f"paper_{i}.pdf", _make_pdf_bytes(f"Paper {i}", [f"Abstract\nRetrieval benchmark method {i}.", f"4. Experiments\nDataset score {i}."]))
+                for i in range(1, 6)
+            ]
+        )
+        _, col = _ephemeral_collection("test_12_chunk_cap")
+        ef = DeterministicHashEmbeddings()
+        index_extracted_documents(docs, collection=col, embedding_function=ef, chunk_size=40, chunk_overlap=5)
+
+        def malformed_analysis_llm(system_prompt: str, user_prompt: str):
+            if system_prompt.startswith("You are the Retrieval Agent"):
+                return "Here is JSON:\n```json\n{\"sub_queries\": [\"retrieval method\", \"dataset score\"]}\n```"
+            if system_prompt.startswith("You are the Analysis Agent"):
+                # Completely unparseable prose to test defensive recovery
+                return "Sorry, I forgot to format this as JSON!"
+            return {
+                "status": "escalate_human_review",
+                "verified_claims_count": 0,
+                "unsupported_claims": [],
+                "contradictions_found": [],
+                "missing_evidence": ["Analysis returned non-JSON prose."],
+                "reviewer_feedback": "Needs human review due to malformed draft.",
+                "escalation_reason": "Defensive recovery triggered.",
+            }
+
+        state = run_comparison_pipeline(
+            user_query="Compare retrieval methods.",
+            collection=col,
+            embedding_function=ef,
+            llm_fn=malformed_analysis_llm,
+            top_k_per_paper=3,
+            max_total_chunks=12,
+        )
+        assert len(state["retrieved_evidence"]) <= 12
+        assert state["needs_human_review"] is True
+        assert "recovered safely" in state["draft_analysis"]["analytical_interpretation"]

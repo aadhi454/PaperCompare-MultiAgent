@@ -9,7 +9,19 @@ from typing import Any, Dict, List, Optional
 from google import genai
 from google.genai import types
 
-from researchmate.config import MODEL_FALLBACKS, settings
+from researchmate.config import (
+    DEFAULT_API_TIMEOUT,
+    DEFAULT_MAX_RETRIES,
+    MODEL_FALLBACKS,
+    resolve_gemini_api_key,
+    settings,
+)
+from researchmate.rag import (
+    GenerationError,
+    MissingAPIKeyError,
+    _build_http_options,
+    format_actionable_error,
+)
 
 
 SUBQUERY_SYSTEM_PROMPT = """You are the Retrieval Agent (Research Evidence Retrieval Specialist) for PaperCompare AI.
@@ -113,11 +125,12 @@ def parse_json_response(raw_text: str) -> Any:
     if fence_match:
         text = fence_match.group(1).strip()
 
-    # Try direct parse first
-    try:
-        return json.loads(text)
-    except json.JSONDecodeError:
-        pass
+    # Try direct parse first (and with trailing comma cleanup)
+    for candidate_text in (text, re.sub(r",\s*([}\]])", r"\1", text)):
+        try:
+            return json.loads(candidate_text)
+        except json.JSONDecodeError:
+            pass
 
     # Extract first {...} or [...] block
     obj_start = text.find("{")
@@ -129,7 +142,6 @@ def parse_json_response(raw_text: str) -> Any:
         end = text.rfind(end_char)
         if end > start:
             snippet = text[start : end + 1]
-            # Remove trailing commas before } or ]
             snippet = re.sub(r",\s*([}\]])", r"\1", snippet)
             return json.loads(snippet)
 
@@ -141,19 +153,22 @@ def call_gemini_text(
     user_prompt: str,
     api_key: Optional[str] = None,
     model: Optional[str] = None,
-    timeout: float = 90.0,
+    timeout: float = DEFAULT_API_TIMEOUT,
+    max_retries: int = DEFAULT_MAX_RETRIES,
     temperature: float = 0.1,
     json_mode: bool = True,
 ) -> str:
-    """Call Google Gemini via google-genai SDK with model fallbacks and LangChain fallback."""
-    key = (api_key or settings.gemini_api_key or "").strip()
-    if not key or key in ("your_api_key_here", "your_gemini_api_key_here", "replace-with-your-gemini-api-key"):
-        raise RuntimeError(
+    """Call Google Gemini via google-genai SDK with strict 25s timeout and max_retries=1."""
+    key = resolve_gemini_api_key(api_key)
+    if not key:
+        raise MissingAPIKeyError(
             "Gemini API key is not configured. Please provide GEMINI_API_KEY in .env, Streamlit Secrets, or the sidebar."
         )
 
-    http_options = types.HttpOptions(timeout=int(timeout * 1000)) if timeout else None
-    client = genai.Client(api_key=key, http_options=http_options)
+    client = genai.Client(
+        api_key=key,
+        http_options=_build_http_options(timeout, max_retries),
+    )
 
     primary = model or settings.gemini_model
     candidate_models: List[str] = []
@@ -162,7 +177,9 @@ def call_gemini_text(
             candidate_models.append(m)
 
     last_error: Optional[Exception] = None
+    active_model = primary
     for model_name in candidate_models:
+        active_model = model_name
         try:
             config_kwargs: Dict[str, Any] = {
                 "system_instruction": system_prompt,
@@ -199,15 +216,22 @@ def call_gemini_text(
                     "permission_denied",
                     "resource_exhausted",
                     "429",
+                    "timeout",
+                    "timed out",
+                    "deadline",
+                    "504",
                 )
             ):
-                raise
+                raise GenerationError(
+                    format_actionable_error(exc, api_key=key, model_name=model_name)
+                ) from exc
+
             if any(
                 kw in err_str
                 for kw in ("not found", "404", "model_not_found", "deprecated", "unknown model")
             ):
                 continue
-            # If json mime type caused a 400 on a specific model, retry without json_mode
+
             if json_mode and ("400" in err_str or "invalid_argument" in err_str or "mime" in err_str):
                 try:
                     response = client.models.generate_content(
@@ -223,28 +247,18 @@ def call_gemini_text(
                 except Exception as inner_exc:
                     last_error = inner_exc
                     continue
-            raise
 
-    # Final fallback via langchain-google-genai
-    try:
-        from langchain_core.messages import HumanMessage, SystemMessage
-        from langchain_google_genai import ChatGoogleGenerativeAI
+            raise GenerationError(
+                format_actionable_error(exc, api_key=key, model_name=model_name)
+            ) from exc
 
-        lc_llm = ChatGoogleGenerativeAI(
-            model="gemini-2.0-flash",
+    raise GenerationError(
+        format_actionable_error(
+            last_error or RuntimeError("All candidate Gemini models failed."),
             api_key=key,
-            temperature=temperature,
-            max_retries=0,
+            model_name=active_model,
         )
-        res = lc_llm.invoke([SystemMessage(content=system_prompt), HumanMessage(content=user_prompt)])
-        if res and res.content:
-            return str(res.content)
-    except Exception as lc_exc:
-        last_error = last_error or lc_exc
-
-    if last_error:
-        raise last_error
-    return ""
+    )
 
 
 def call_gemini_json(
@@ -252,7 +266,8 @@ def call_gemini_json(
     user_prompt: str,
     api_key: Optional[str] = None,
     model: Optional[str] = None,
-    timeout: float = 90.0,
+    timeout: float = DEFAULT_API_TIMEOUT,
+    max_retries: int = DEFAULT_MAX_RETRIES,
 ) -> Any:
     """Invoke Gemini and parse the returned JSON payload."""
     raw = call_gemini_text(
@@ -261,7 +276,12 @@ def call_gemini_json(
         api_key=api_key,
         model=model,
         timeout=timeout,
+        max_retries=max_retries,
         temperature=0.1,
         json_mode=True,
     )
-    return parse_json_response(raw)
+    try:
+        return parse_json_response(raw)
+    except Exception as exc:
+        # Retry once without strict JSON mime if formatting failed, or return raw error context
+        raise ValueError(f"Malformed JSON from Gemini ({model or settings.gemini_model}): {exc}") from exc

@@ -7,8 +7,8 @@ import re
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 from researchmate.agents.state import ComparisonState, VerificationReportModel
-from researchmate.prompts import VERIFICATION_SYSTEM_PROMPT, call_gemini_json
-from researchmate.rag import format_evidence_for_prompt
+from researchmate.prompts import VERIFICATION_SYSTEM_PROMPT, call_gemini_json, parse_json_response
+from researchmate.rag import RAGError, format_evidence_for_prompt
 
 
 MAX_REVISIONS = 2
@@ -160,7 +160,22 @@ def make_verification_node(
         )
 
         caller = llm_fn or call_gemini_json
-        raw_audit = caller(VERIFICATION_SYSTEM_PROMPT, user_prompt)
+        try:
+            raw_audit = caller(VERIFICATION_SYSTEM_PROMPT, user_prompt)
+            if isinstance(raw_audit, str):
+                raw_audit = parse_json_response(raw_audit)
+        except RAGError:
+            raise
+        except Exception as parse_exc:
+            raw_audit = {
+                "status": "escalate_human_review",
+                "verified_claims_count": 0,
+                "unsupported_claims": [],
+                "contradictions_found": [],
+                "missing_evidence": [f"Verification parser recovered from malformed output: {parse_exc}"],
+                "reviewer_feedback": "Auditor output could not be parsed cleanly; escalated for human review.",
+                "escalation_reason": "Malformed JSON returned by verification model.",
+            }
         if not isinstance(raw_audit, dict):
             raw_audit = {}
 

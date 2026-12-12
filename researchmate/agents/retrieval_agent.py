@@ -6,8 +6,8 @@ import json
 from typing import Any, Callable, Dict, List, Optional
 
 from researchmate.agents.state import ComparisonState
-from researchmate.prompts import SUBQUERY_SYSTEM_PROMPT, call_gemini_json
-from researchmate.rag import get_collection_inventory, retrieve_across_papers
+from researchmate.prompts import SUBQUERY_SYSTEM_PROMPT, call_gemini_json, parse_json_response
+from researchmate.rag import RAGError, get_collection_inventory, retrieve_across_papers
 
 
 def _fallback_sub_queries(user_query: str) -> List[str]:
@@ -42,6 +42,8 @@ def decompose_query_into_subqueries(
     caller = llm_fn or call_gemini_json
     try:
         resp = caller(SUBQUERY_SYSTEM_PROMPT, user_prompt)
+        if isinstance(resp, str):
+            resp = parse_json_response(resp)
         if isinstance(resp, dict) and isinstance(resp.get("sub_queries"), list):
             cleaned = [str(s).strip() for s in resp["sub_queries"] if str(s).strip()]
             if 2 <= len(cleaned) <= 4:
@@ -54,6 +56,8 @@ def decompose_query_into_subqueries(
             cleaned = [str(s).strip() for s in resp if str(s).strip()]
             if len(cleaned) >= 2:
                 return cleaned[:4]
+    except RAGError:
+        raise
     except Exception:
         pass
 
@@ -107,7 +111,8 @@ def make_retrieval_node(
     collection: Optional[Any] = None,
     embedding_function: Optional[Any] = None,
     llm_fn: Optional[Callable[[str, str], Any]] = None,
-    top_k_per_paper: int = 4,
+    top_k_per_paper: int = 3,
+    max_total_chunks: int = 12,
 ):
     """Create the LangGraph node function for Agent 1 (Retrieval Agent)."""
 
@@ -168,14 +173,29 @@ def make_retrieval_node(
                 ):
                     deduped_by_chunk_id[cid] = item
 
-        # Order retrieved evidence deterministically by doc_id and score descending (cap per paper if very large)
-        retrieved_evidence: List[Dict[str, Any]] = []
+        # Balanced round-robin selection across papers capped at max_total_chunks (default 12)
+        per_paper_sorted: Dict[str, List[Dict[str, Any]]] = {}
         for p in indexed_papers:
             did = p["doc_id"]
             paper_items = [ev for ev in deduped_by_chunk_id.values() if ev.get("doc_id") == did]
             paper_items.sort(key=lambda x: (-float(x.get("score", 0.0)), int(x.get("page", 1))))
-            # Keep up to top_k_per_paper * 2 unique chunks per paper so context remains rich yet balanced
-            retrieved_evidence.extend(paper_items[: max(top_k_per_paper, top_k_per_paper * 2)])
+            per_paper_sorted[did] = paper_items[: max(1, top_k_per_paper)]
+
+        retrieved_evidence: List[Dict[str, Any]] = []
+        round_idx = 0
+        while len(retrieved_evidence) < max_total_chunks:
+            added_this_round = False
+            for p in indexed_papers:
+                did = p["doc_id"]
+                bucket = per_paper_sorted.get(did) or []
+                if round_idx < len(bucket):
+                    retrieved_evidence.append(bucket[round_idx])
+                    added_this_round = True
+                    if len(retrieved_evidence) >= max_total_chunks:
+                        break
+            if not added_this_round:
+                break
+            round_idx += 1
 
         coverage = compute_evidence_coverage(indexed_papers, retrieved_evidence)
 

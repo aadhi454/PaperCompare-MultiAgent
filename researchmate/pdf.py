@@ -298,6 +298,28 @@ def extract_paper_title(doc: pymupdf.Document, filename: str) -> str:
     return stem.replace("_", " ").replace("-", " ").strip() or filename
 
 
+DEFAULT_CHUNK_SIZE = 1600
+DEFAULT_CHUNK_OVERLAP = 200
+
+
+def clean_extracted_page_text(raw_text: str) -> str:
+    """Normalize PDF page text by removing repeated whitespace and lone page-number artifacts."""
+    if not raw_text:
+        return ""
+    text = raw_text.replace("\r\n", "\n").replace("\r", "\n").replace("\x00", "")
+    cleaned_lines: List[str] = []
+    for line in text.splitlines():
+        # Collapse runs of spaces/tabs inside a line while keeping line boundaries for heading detection
+        normalized = re.sub(r"[ \t\f\v]+", " ", line).strip()
+        # Drop isolated page numbers (e.g., "1", "12") on standalone lines
+        if normalized and normalized.isdigit() and len(normalized) <= 3:
+            continue
+        cleaned_lines.append(normalized)
+    joined = "\n".join(cleaned_lines)
+    # Collapse 3+ consecutive newlines down to paragraph break
+    return re.sub(r"\n{3,}", "\n\n", joined).strip()
+
+
 def extract_document_from_pdf(
     pdf_input: Union[bytes, io.BytesIO, str],
     filename: str = "document.pdf",
@@ -340,9 +362,11 @@ def extract_document_from_pdf(
             page = doc[page_index]
             page_number = page_index + 1  # 1-based page number
             try:
-                page_text = page.get_text() or ""
+                raw_page_text = page.get_text() or ""
             except Exception:
-                page_text = ""
+                raw_page_text = ""
+
+            page_text = clean_extracted_page_text(raw_page_text)
 
             page_sections: List[str] = []
             for line in page_text.splitlines():
@@ -427,8 +451,8 @@ def extract_multiple_pdfs(
 
 def _split_text_with_overlap(
     text: str,
-    chunk_size: int = 1000,
-    chunk_overlap: int = 180,
+    chunk_size: int = DEFAULT_CHUNK_SIZE,
+    chunk_overlap: int = DEFAULT_CHUNK_OVERLAP,
 ) -> List[str]:
     """Split text along natural breakpoints with overlap."""
     cleaned = text.strip()
@@ -503,8 +527,8 @@ def _segment_page_by_sections(
 
 def chunk_extracted_document(
     document: ExtractedDocument,
-    chunk_size: int = 1000,
-    chunk_overlap: int = 180,
+    chunk_size: int = DEFAULT_CHUNK_SIZE,
+    chunk_overlap: int = DEFAULT_CHUNK_OVERLAP,
 ) -> List[PaperChunk]:
     """Split an ExtractedDocument into overlapping section-aware PaperChunk objects."""
     chunks: List[PaperChunk] = []

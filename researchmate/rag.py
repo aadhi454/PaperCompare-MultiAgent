@@ -1,17 +1,18 @@
-"""Multi-document RAG pipeline with ChromaDB and Gemini embeddings.
+"""Multi-document RAG pipeline with ChromaDB and batch Gemini embeddings.
 
 Implements:
-- Gemini RETRIEVAL_DOCUMENT / RETRIEVAL_QUERY embedding wrapper (models/gemini-embedding-001)
-- Multi-PDF chunking and deduplicated ChromaDB indexing
-- Per-paper balanced retrieval (`retrieve_across_papers`)
-- Strict citation formatting: [Paper Title | File: doc_id | Page X | Section Y]
-- Collection inventory and reset management
+- True batch Gemini embeddings (50 chunks/call) via google-genai SDK
+- Fail-fast 25s timeout and max_retries=1 with transparent HTTP error diagnostics
+- Thread-safe ChromaDB client caching for Streamlit Cloud SQLite reliability
+- Duplicate-skipping ingestion (`doc_id` + `page_count`) with per-batch progress callbacks
+- Balanced per-paper retrieval (`retrieve_across_papers`) and strict citation formatting
 """
 
 from __future__ import annotations
 
 import os
 import re
+import threading
 import time
 from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple, Union
 
@@ -20,8 +21,15 @@ from chromadb.config import Settings as ChromaSettings
 from google import genai
 from google.genai import types
 
-from researchmate.config import settings
+from researchmate.config import (
+    DEFAULT_API_TIMEOUT,
+    DEFAULT_MAX_RETRIES,
+    resolve_gemini_api_key,
+    settings,
+)
 from researchmate.pdf import (
+    DEFAULT_CHUNK_OVERLAP,
+    DEFAULT_CHUNK_SIZE,
     ExtractedDocument,
     ExtractedPage,
     PaperChunk,
@@ -30,6 +38,10 @@ from researchmate.pdf import (
 )
 
 COLLECTION_NAME = "papercompare_papers"
+DEFAULT_EMBED_BATCH_SIZE = 50
+
+_CHROMA_CLIENT_CACHE: Dict[str, chromadb.api.ClientAPI] = {}
+_CHROMA_LOCK = threading.Lock()
 
 
 class RAGError(Exception):
@@ -67,146 +79,215 @@ def format_short_citation(paper_title: str, page: int, section: str) -> str:
     return f"[{title}, Page {int(page)}, Section {sec}]"
 
 
-def format_actionable_error(exc: Exception, api_key: Optional[str] = None) -> str:
-    """Format exceptions into clear diagnostic messages while redacting any API key."""
-    msg = str(exc)
-    key_to_mask = api_key or settings.gemini_api_key
-    if key_to_mask and len(key_to_mask) > 4 and key_to_mask in msg:
-        msg = msg.replace(key_to_mask, "[REDACTED_API_KEY]")
+def _extract_http_status(exc: Exception, raw_msg: str) -> Optional[int]:
+    for attr in ("status_code", "code"):
+        val = getattr(exc, attr, None)
+        if isinstance(val, int) and 100 <= val <= 599:
+            return val
+    m = re.search(r"\b(400|401|403|404|408|429|500|502|503|504)\b", raw_msg)
+    return int(m.group(1)) if m else None
 
-    msg_lower = msg.lower()
 
-    if "api key is not configured" in msg_lower or "missingapikey" in msg_lower:
-        return (
-            "Gemini API key is required. Please enter your API key in the sidebar under "
-            "'API Key Status', or set GEMINI_API_KEY in your .env file / Streamlit Secrets."
+def format_actionable_error(
+    exc: Exception,
+    api_key: Optional[str] = None,
+    model_name: Optional[str] = None,
+) -> str:
+    """Format exceptions transparently with HTTP status, active model, raw error, and fix hint.
+
+    Always redacts any API key before returning text.
+    """
+    raw_msg = str(exc) or exc.__class__.__name__
+    key_to_mask = api_key or resolve_gemini_api_key()
+    if key_to_mask and len(key_to_mask) > 4 and key_to_mask in raw_msg:
+        raw_msg = raw_msg.replace(key_to_mask, "[REDACTED_API_KEY]")
+
+    msg_lower = raw_msg.lower()
+    http_code = _extract_http_status(exc, raw_msg)
+    model_tag = f" on model '{model_name}'" if model_name else ""
+    code_tag = f"HTTP {http_code}" if http_code else exc.__class__.__name__
+
+    if "api key is not configured" in msg_lower or isinstance(exc, MissingAPIKeyError):
+        hint = (
+            "Gemini API key is required. Add GEMINI_API_KEY in .env / Streamlit Secrets, "
+            "or enter it under 'Session API Key' in the sidebar."
         )
-    if any(
+    elif http_code in (401, 403) or any(
         kw in msg_lower
         for kw in (
             "api_key_invalid",
             "api key not valid",
             "unauthenticated",
-            "401",
+            "permission_denied",
             "access_token_type_unsupported",
-            "access_token",
         )
-    ) or ("invalid_argument" in msg_lower and "key" in msg_lower):
-        return (
-            "Invalid Gemini API key (401 Unauthenticated). "
-            "Please use a valid Google AI Studio API key starting with 'AIzaSy'."
-        )
-    if "permission_denied" in msg_lower or "403" in msg_lower:
-        return (
-            "Permission denied by Google AI Studio (403). "
-            "Verify that your API key has access to Gemini models and active quota."
-        )
-    if any(kw in msg_lower for kw in ("deadline", "timed out", "timeout", "504")):
-        return "Gemini request timed out (504). Please try submitting the request again."
-    if any(kw in msg_lower for kw in ("resource_exhausted", "429", "quota")):
-        return (
-            "Gemini API rate limit or quota exceeded (429). "
-            "Please wait a moment before retrying or check your Google AI Studio quota."
-        )
-    if "not found" in msg_lower or "404" in msg_lower:
-        return "The requested Gemini model was not found or is unsupported for this API key."
-    if any(
-        kw in msg_lower
-        for kw in ("dns", "nodename", "503", "connecterror", "connectionerror")
     ):
-        return "Unable to connect to Google Gemini services. Verify your network connectivity."
+        hint = (
+            "Authentication/permission rejected. Verify your Google AI Studio GEMINI_API_KEY "
+            "and confirm the Generative Language API is enabled for that key."
+        )
+    elif http_code == 429 or "resource_exhausted" in msg_lower or "quota" in msg_lower:
+        hint = (
+            "Rate limit or quota exceeded (429). Wait ~60s before retrying or upgrade/check "
+            "quota in Google AI Studio."
+        )
+    elif http_code == 404 or "not found" in msg_lower or "model_not_found" in msg_lower:
+        hint = (
+            "Requested model was not found or is unsupported for this API version. "
+            "Select 'gemini-3.5-flash-lite' or 'gemini-2.0-flash' in the sidebar."
+        )
+    elif http_code in (408, 504) or any(kw in msg_lower for kw in ("deadline", "timed out", "timeout")):
+        hint = (
+            "Request timed out after 25s. Check your network connection or try with fewer chunks/pages."
+        )
+    elif http_code in (500, 502, 503) or any(
+        kw in msg_lower for kw in ("dns", "nodename", "connecterror", "connectionerror")
+    ):
+        hint = "Unable to reach Google Gemini servers. Check internet connectivity or retry shortly."
+    else:
+        hint = "Check your Gemini configuration, PDF input, or network connection."
 
-    return f"Service error: {msg}"
+    return f"{code_tag}{model_tag} — Fix: {hint} | Raw error: {raw_msg}"
+
+
+def _build_http_options(timeout: float, max_retries: int) -> types.HttpOptions:
+    """Build fail-fast google-genai HttpOptions (25s timeout, max_retries=1 for 5xx only)."""
+    attempts = max(1, int(max_retries) + 1)
+    return types.HttpOptions(
+        timeout=int(max(1.0, float(timeout)) * 1000),
+        retry_options=types.HttpRetryOptions(
+            attempts=attempts,
+            initial_delay=0.5,
+            max_delay=1.5,
+            http_status_codes=[500, 502, 503, 504],
+        ),
+    )
 
 
 class GeminiRetrievalEmbeddings:
-    """Gemini embedding wrapper supporting RETRIEVAL_DOCUMENT and RETRIEVAL_QUERY."""
+    """Batch Gemini embedding client using google-genai SDK with fail-fast timeout/retries."""
 
     def __init__(
         self,
         model: Optional[str] = None,
         google_api_key: Optional[str] = None,
-        timeout: float = 60.0,
-        batch_size: int = 50,
+        timeout: float = DEFAULT_API_TIMEOUT,
+        max_retries: int = DEFAULT_MAX_RETRIES,
+        batch_size: int = DEFAULT_EMBED_BATCH_SIZE,
     ):
         raw_model = model or settings.gemini_embedding_model or "models/gemini-embedding-001"
         if not raw_model.startswith("models/"):
             raw_model = f"models/{raw_model}"
 
-        key = google_api_key or settings.gemini_api_key
-        if not key or key.strip() in ("", "your_api_key_here", "your_gemini_api_key_here", "replace-with-your-gemini-api-key"):
+        key = resolve_gemini_api_key(google_api_key)
+        if not key:
             raise MissingAPIKeyError(
-                "Gemini API key is not configured. Please add GEMINI_API_KEY to .env or Streamlit Secrets."
+                "Gemini API key is not configured. Please add GEMINI_API_KEY to .env, Streamlit Secrets, or the sidebar."
             )
 
         self.model = raw_model
-        self.google_api_key = key.strip()
-        self.timeout = timeout
-        self.batch_size = max(1, batch_size)
-        http_options = types.HttpOptions(timeout=int(timeout * 1000)) if timeout else None
-        self._client = genai.Client(api_key=self.google_api_key, http_options=http_options)
+        self.google_api_key = key
+        self.timeout = float(timeout)
+        self.max_retries = int(max_retries)
+        self.batch_size = max(1, min(int(batch_size), 100))
+        self._client = genai.Client(
+            api_key=self.google_api_key,
+            http_options=_build_http_options(self.timeout, self.max_retries),
+        )
 
     def _embed_batch(self, contents: List[str], task_type: Optional[str]) -> List[List[float]]:
         candidate_models = [self.model]
         if self.model != "models/gemini-embedding-001":
             candidate_models.append("models/gemini-embedding-001")
-        if self.model != "models/text-embedding-004":
-            candidate_models.append("models/text-embedding-004")
 
         last_exc: Optional[Exception] = None
+        active_model = self.model
         for model_name in candidate_models:
-            for t_type in ([task_type, None] if task_type else [None]):
-                for attempt in range(4):
+            active_model = model_name
+            try:
+                config = types.EmbedContentConfig(task_type=task_type) if task_type else None
+                resp = self._client.models.embed_content(
+                    model=model_name,
+                    contents=contents,
+                    config=config,
+                )
+                vectors = [list(e.values) for e in (resp.embeddings or [])]
+                if len(vectors) == len(contents):
+                    return vectors
+                last_exc = RuntimeError(
+                    f"Embedding count mismatch: expected {len(contents)}, received {len(vectors)}."
+                )
+            except Exception as exc:
+                last_exc = exc
+                err_str = str(exc).lower()
+                code = _extract_http_status(exc, str(exc))
+                # Fail fast on auth, quota, timeout, or bad request errors
+                if code in (400, 401, 403, 408, 429, 504) or any(
+                    kw in err_str
+                    for kw in (
+                        "401",
+                        "403",
+                        "429",
+                        "unauthenticated",
+                        "permission_denied",
+                        "resource_exhausted",
+                        "api key not valid",
+                        "api_key_invalid",
+                        "timeout",
+                        "timed out",
+                    )
+                ):
+                    raise EmbeddingError(
+                        format_actionable_error(exc, api_key=self.google_api_key, model_name=model_name)
+                    ) from exc
+
+                # If task_type caused an argument error, retry once without task_type
+                if task_type and ("task_type" in err_str or "invalid_argument" in err_str):
                     try:
-                        config = types.EmbedContentConfig(task_type=t_type) if t_type else None
                         resp = self._client.models.embed_content(
                             model=model_name,
                             contents=contents,
-                            config=config,
+                            config=None,
                         )
                         vectors = [list(e.values) for e in (resp.embeddings or [])]
                         if len(vectors) == len(contents):
                             return vectors
-                        break
-                    except Exception as exc:
-                        last_exc = exc
-                        err_str = str(exc).lower()
-                        if any(
-                            kw in err_str
-                            for kw in (
-                                "401",
-                                "unauthenticated",
-                                "api key not valid",
-                                "api_key_invalid",
-                                "403",
-                                "permission_denied",
-                            )
-                        ):
-                            raise EmbeddingError(format_actionable_error(exc, self.google_api_key)) from exc
+                    except Exception as inner_exc:
+                        last_exc = inner_exc
 
-                        if ("429" in err_str or "resource_exhausted" in err_str) and attempt < 3:
-                            delay_match = re.search(r"retry in (\d+(?:\.\d+)?)s", err_str)
-                            wait_sec = float(delay_match.group(1)) + 2.0 if delay_match else 60.0
-                            wait_sec = min(max(wait_sec, 10.0), 68.0)
-                            time.sleep(wait_sec)
-                            continue
-
-                        if "429" in err_str or "resource_exhausted" in err_str:
-                            raise EmbeddingError(format_actionable_error(exc, self.google_api_key)) from exc
-                        break
+                if code == 404 or "not found" in err_str:
+                    continue
+                raise EmbeddingError(
+                    format_actionable_error(exc, api_key=self.google_api_key, model_name=model_name)
+                ) from exc
 
         raise EmbeddingError(
-            format_actionable_error(last_exc or RuntimeError("Empty embedding response"), self.google_api_key)
+            format_actionable_error(
+                last_exc or RuntimeError("Empty embedding response"),
+                api_key=self.google_api_key,
+                model_name=active_model,
+            )
         )
 
-    def embed_documents(self, texts: List[str]) -> List[List[float]]:
-        """Embed document chunks using RETRIEVAL_DOCUMENT task type in batches."""
+    def embed_documents(
+        self,
+        texts: List[str],
+        progress_callback: Optional[Callable[[int, int, int, int], None]] = None,
+    ) -> List[List[float]]:
+        """Embed document chunks in batches of 50 per API call."""
         if not texts:
             return []
+        total_chunks = len(texts)
+        total_batches = (total_chunks + self.batch_size - 1) // self.batch_size
         all_vectors: List[List[float]] = []
-        for idx in range(0, len(texts), self.batch_size):
-            batch = texts[idx : idx + self.batch_size]
-            all_vectors.extend(self._embed_batch(batch, task_type="RETRIEVAL_DOCUMENT"))
+
+        for batch_idx, start in enumerate(range(0, total_chunks, self.batch_size), start=1):
+            batch = texts[start : start + self.batch_size]
+            vectors = self._embed_batch(batch, task_type="RETRIEVAL_DOCUMENT")
+            all_vectors.extend(vectors)
+            if progress_callback:
+                progress_callback(batch_idx, total_batches, len(all_vectors), total_chunks)
+
         return all_vectors
 
     def embed_query(self, text: str) -> List[float]:
@@ -217,34 +298,65 @@ class GeminiRetrievalEmbeddings:
 
 def get_embedding_function(
     api_key: Optional[str] = None,
-    timeout: float = 60.0,
+    timeout: float = DEFAULT_API_TIMEOUT,
+    max_retries: int = DEFAULT_MAX_RETRIES,
 ) -> GeminiRetrievalEmbeddings:
-    """Instantiate the default Gemini embedding wrapper."""
-    key = api_key or settings.gemini_api_key
-    if not key or key.strip() in ("", "your_api_key_here", "your_gemini_api_key_here", "replace-with-your-gemini-api-key"):
+    """Instantiate the batch Gemini retrieval embedding client."""
+    resolved_key = resolve_gemini_api_key(api_key)
+    if not resolved_key:
         raise MissingAPIKeyError(
             "Gemini API key is not configured. Please set GEMINI_API_KEY in .env, Streamlit Secrets, or the sidebar."
         )
     return GeminiRetrievalEmbeddings(
         model=settings.gemini_embedding_model,
-        google_api_key=key,
+        google_api_key=resolved_key,
         timeout=timeout,
+        max_retries=max_retries,
+        batch_size=DEFAULT_EMBED_BATCH_SIZE,
     )
 
 
-def get_chroma_client(persist_dir: Optional[str] = None) -> chromadb.api.ClientAPI:
-    """Create or return a ChromaDB PersistentClient with EphemeralClient fallback."""
-    target_dir = persist_dir or settings.chroma_dir or "./chroma_db"
+def _is_writable_dir(path: str) -> bool:
     try:
-        os.makedirs(target_dir, exist_ok=True)
-        return chromadb.PersistentClient(
-            path=target_dir,
-            settings=ChromaSettings(anonymized_telemetry=False),
-        )
+        os.makedirs(path, exist_ok=True)
+        probe = os.path.join(path, ".write_probe")
+        with open(probe, "w", encoding="utf-8") as fh:
+            fh.write("ok")
+        os.remove(probe)
+        return True
     except Exception:
-        return chromadb.EphemeralClient(
-            settings=ChromaSettings(anonymized_telemetry=False)
-        )
+        return False
+
+
+def get_chroma_client(persist_dir: Optional[str] = None) -> chromadb.api.ClientAPI:
+    """Return a cached thread-safe ChromaDB PersistentClient with writable-path fallback."""
+    target_dir = persist_dir or settings.chroma_dir or "./chroma_db"
+    abs_dir = os.path.abspath(target_dir)
+
+    with _CHROMA_LOCK:
+        if abs_dir in _CHROMA_CLIENT_CACHE:
+            return _CHROMA_CLIENT_CACHE[abs_dir]
+
+        for candidate in (abs_dir, "/tmp/papercompare_chroma_db"):
+            if _is_writable_dir(candidate):
+                if candidate in _CHROMA_CLIENT_CACHE:
+                    return _CHROMA_CLIENT_CACHE[candidate]
+                try:
+                    client = chromadb.PersistentClient(
+                        path=candidate,
+                        settings=ChromaSettings(anonymized_telemetry=False),
+                    )
+                    _CHROMA_CLIENT_CACHE[candidate] = client
+                    _CHROMA_CLIENT_CACHE[abs_dir] = client
+                    return client
+                except Exception:
+                    continue
+
+        if "__ephemeral__" not in _CHROMA_CLIENT_CACHE:
+            _CHROMA_CLIENT_CACHE["__ephemeral__"] = chromadb.EphemeralClient(
+                settings=ChromaSettings(anonymized_telemetry=False)
+            )
+        return _CHROMA_CLIENT_CACHE["__ephemeral__"]
 
 
 def get_collection(
@@ -332,33 +444,71 @@ def get_collection_inventory(
     return {"indexed_papers": indexed_papers}
 
 
+def _is_doc_already_indexed(
+    collection: chromadb.Collection,
+    doc: ExtractedDocument,
+) -> Tuple[bool, int, Set[str]]:
+    """Check if doc_id with matching page_count is already stored in ChromaDB."""
+    existing = collection.get(where={"doc_id": doc.doc_id}, include=["metadatas"])
+    existing_ids: Set[str] = set(existing.get("ids") or [])
+    if not existing_ids:
+        return False, 0, existing_ids
+
+    metas = existing.get("metadatas") or []
+    stored_pages = {int(m.get("page_count") or 0) for m in metas if m}
+    if doc.page_count in stored_pages:
+        return True, len(existing_ids), existing_ids
+
+    return False, len(existing_ids), existing_ids
+
+
 def index_extracted_documents(
     documents: Sequence[ExtractedDocument],
     collection: Optional[chromadb.Collection] = None,
     embedding_function: Optional[Any] = None,
     force_reindex: bool = False,
-    chunk_size: int = 1000,
-    chunk_overlap: int = 180,
+    chunk_size: int = DEFAULT_CHUNK_SIZE,
+    chunk_overlap: int = DEFAULT_CHUNK_OVERLAP,
+    progress_callback: Optional[Callable[[str, str, float], None]] = None,
     on_progress: Optional[Callable[[str, str, float], None]] = None,
 ) -> Dict[str, Any]:
-    """Chunk, embed, and store multiple ExtractedDocument objects in ChromaDB."""
+    """Chunk, batch-embed (50 chunks/call), and store ExtractedDocument objects in ChromaDB."""
     if not documents:
         raise RAGError("No extracted PDF documents provided for indexing.")
 
+    cb = progress_callback or on_progress
     col = collection or get_collection()
     ef = embedding_function or get_embedding_function()
     t0 = time.perf_counter()
 
     def report(stage: str, message: str) -> None:
-        if on_progress:
-            on_progress(stage, message, time.perf_counter() - t0)
+        if cb:
+            cb(stage, message, time.perf_counter() - t0)
 
     indexed_papers: List[Dict[str, Any]] = []
     total_chunks_added = 0
     skipped_papers = 0
 
     for idx, doc in enumerate(documents, start=1):
-        report("chunking", f"[{idx}/{len(documents)}] Chunking '{doc.doc_id}'...")
+        already_indexed, existing_count, existing_ids = _is_doc_already_indexed(col, doc)
+        if not force_reindex and already_indexed:
+            skipped_papers += 1
+            report(
+                "skip",
+                f"[{idx}/{len(documents)}] Already indexed '{doc.doc_id}' ({doc.page_count} pages, {existing_count} chunks) — skipped re-embedding.",
+            )
+            indexed_papers.append(
+                {
+                    "doc_id": doc.doc_id,
+                    "paper_title": doc.paper_title,
+                    "page_count": doc.page_count,
+                    "chunk_count": existing_count,
+                    "status": "Already indexed",
+                }
+            )
+            continue
+
+        report("chunking", f"[{idx}/{len(documents)}] Chunking '{doc.doc_id}' ({doc.page_count} pages)...")
         chunks: List[PaperChunk] = chunk_extracted_document(
             doc,
             chunk_size=chunk_size,
@@ -368,41 +518,35 @@ def index_extracted_documents(
             raise RAGError(f"No readable text chunks produced for '{doc.doc_id}'.")
 
         expected_ids = [c.chunk_id for c in chunks]
-        existing = col.get(where={"doc_id": doc.doc_id}, include=[])
-        existing_ids: Set[str] = set(existing.get("ids") or [])
-
-        if not force_reindex and existing_ids == set(expected_ids):
-            skipped_papers += 1
-            report(
-                "skip",
-                f"[{idx}/{len(documents)}] '{doc.doc_id}' already indexed ({len(chunks)} chunks).",
-            )
-            indexed_papers.append(
-                {
-                    "doc_id": doc.doc_id,
-                    "paper_title": doc.paper_title,
-                    "page_count": doc.page_count,
-                    "chunk_count": len(chunks),
-                    "status": "cached",
-                }
-            )
-            continue
-
         if existing_ids:
             col.delete(ids=list(existing_ids))
 
-        report(
-            "embedding",
-            f"[{idx}/{len(documents)}] Embedding {len(chunks)} chunks for '{doc.doc_id}'...",
-        )
         texts = [c.text for c in chunks]
         metadatas = [c.to_metadata() for c in chunks]
+
+        def _on_batch(batch_num: int, total_batches: int, done: int, total: int) -> None:
+            report(
+                "embedding",
+                f"[{idx}/{len(documents)}] Embedded batch {batch_num}/{total_batches} ({done}/{total} chunks) for '{doc.doc_id}'.",
+            )
+
+        report(
+            "embedding",
+            f"[{idx}/{len(documents)}] Starting batch embedding ({len(chunks)} chunks) for '{doc.doc_id}'...",
+        )
         try:
-            vectors = ef.embed_documents(texts)
+            # Support both our batch progress_callback and minimal 1-arg mock embedders
+            try:
+                vectors = ef.embed_documents(texts, progress_callback=_on_batch)
+            except TypeError:
+                vectors = ef.embed_documents(texts)
+                _on_batch(1, 1, len(texts), len(texts))
         except EmbeddingError:
             raise
         except Exception as exc:
-            raise EmbeddingError(format_actionable_error(exc)) from exc
+            raise EmbeddingError(
+                format_actionable_error(exc, model_name=getattr(ef, "model", settings.gemini_embedding_model))
+            ) from exc
 
         col.add(
             ids=expected_ids,
@@ -421,7 +565,7 @@ def index_extracted_documents(
             }
         )
 
-    report("complete", f"Indexed {len(documents)} papers in {time.perf_counter() - t0:.1f}s.")
+    report("complete", f"Processed {len(documents)} paper(s) in {time.perf_counter() - t0:.1f}s.")
     return {
         "papers": indexed_papers,
         "total_chunks_added": total_chunks_added,
@@ -434,8 +578,9 @@ def index_papers(
     collection: Optional[chromadb.Collection] = None,
     embedding_function: Optional[Any] = None,
     force_reindex: bool = False,
-    chunk_size: int = 1000,
-    chunk_overlap: int = 180,
+    chunk_size: int = DEFAULT_CHUNK_SIZE,
+    chunk_overlap: int = DEFAULT_CHUNK_OVERLAP,
+    progress_callback: Optional[Callable[[str, str, float], None]] = None,
     on_progress: Optional[Callable[[str, str, float], None]] = None,
 ) -> Dict[str, Any]:
     """Extract and index multiple PDF files into ChromaDB."""
@@ -447,23 +592,18 @@ def index_papers(
         force_reindex=force_reindex,
         chunk_size=chunk_size,
         chunk_overlap=chunk_overlap,
-        on_progress=on_progress,
+        progress_callback=progress_callback or on_progress,
     )
 
 
 def retrieve_across_papers(
     query: str,
-    top_k_per_paper: int = 4,
+    top_k_per_paper: int = 3,
     collection: Optional[chromadb.Collection] = None,
     embedding_function: Optional[Any] = None,
     doc_ids: Optional[Sequence[str]] = None,
 ) -> List[Dict[str, Any]]:
-    """Retrieve balanced evidence across every indexed paper in ChromaDB.
-
-    Queries ChromaDB separately for each indexed `doc_id` up to `top_k_per_paper`
-    so long papers never crowd out shorter papers, deduplicates by `chunk_id`,
-    and attaches strict source citations.
-    """
+    """Retrieve balanced evidence across every indexed paper in ChromaDB."""
     if not query or not query.strip():
         return []
 
@@ -487,7 +627,9 @@ def retrieve_across_papers(
     except EmbeddingError:
         raise
     except Exception as exc:
-        raise RetrievalError(f"Failed to embed retrieval query: {format_actionable_error(exc)}") from exc
+        raise RetrievalError(
+            format_actionable_error(exc, model_name=getattr(ef, "model", settings.gemini_embedding_model))
+        ) from exc
 
     results: List[Dict[str, Any]] = []
     seen_chunk_ids: Set[str] = set()
@@ -565,8 +707,8 @@ def split_pages_into_chunks(
     pages: List[ExtractedPage],
     filename: str,
     paper_title: Optional[str] = None,
-    chunk_size: int = 1000,
-    chunk_overlap: int = 180,
+    chunk_size: int = DEFAULT_CHUNK_SIZE,
+    chunk_overlap: int = DEFAULT_CHUNK_OVERLAP,
 ) -> List[PaperChunk]:
     """Compatibility helper to chunk ExtractedPage objects into PaperChunk instances."""
     doc = ExtractedDocument(
@@ -576,3 +718,68 @@ def split_pages_into_chunks(
         pages=pages,
     )
     return chunk_extracted_document(doc, chunk_size=chunk_size, chunk_overlap=chunk_overlap)
+
+
+def verify_api_key(
+    api_key: Optional[str] = None,
+    llm_model: Optional[str] = None,
+    embedding_model: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Run fast 1-token LLM and 1-string embedding checks against active Gemini models."""
+    resolved_key = resolve_gemini_api_key(api_key)
+    target_llm = llm_model or settings.gemini_model
+    target_emb = embedding_model or settings.gemini_embedding_model
+
+    if not resolved_key:
+        err = "Missing API key — enter GEMINI_API_KEY in Session API Key, .env, or Streamlit Secrets."
+        return {
+            "llm_ok": False,
+            "llm_model": target_llm,
+            "llm_detail": err,
+            "embedding_ok": False,
+            "embedding_model": target_emb,
+            "embedding_detail": err,
+        }
+
+    # 1. Test LLM 1-token call
+    llm_ok = False
+    llm_detail = ""
+    try:
+        client = genai.Client(
+            api_key=resolved_key,
+            http_options=_build_http_options(DEFAULT_API_TIMEOUT, DEFAULT_MAX_RETRIES),
+        )
+        resp = client.models.generate_content(
+            model=target_llm,
+            contents="ok",
+            config=types.GenerateContentConfig(max_output_tokens=4, temperature=0.0),
+        )
+        llm_ok = bool(resp)
+        llm_detail = f"Connected ({target_llm})"
+    except Exception as exc:
+        llm_detail = format_actionable_error(exc, api_key=resolved_key, model_name=target_llm)
+
+    # 2. Test embedding call
+    emb_ok = False
+    emb_detail = ""
+    try:
+        emb_client = GeminiRetrievalEmbeddings(
+            model=target_emb,
+            google_api_key=resolved_key,
+            timeout=DEFAULT_API_TIMEOUT,
+            max_retries=DEFAULT_MAX_RETRIES,
+        )
+        vec = emb_client.embed_query("ping")
+        emb_ok = bool(vec and len(vec) > 0)
+        emb_detail = f"Connected ({target_emb}, dim={len(vec)})"
+    except Exception as exc:
+        emb_detail = format_actionable_error(exc, api_key=resolved_key, model_name=target_emb)
+
+    return {
+        "llm_ok": llm_ok,
+        "llm_model": target_llm,
+        "llm_detail": llm_detail,
+        "embedding_ok": emb_ok,
+        "embedding_model": target_emb,
+        "embedding_detail": emb_detail,
+    }
